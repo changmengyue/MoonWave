@@ -24,6 +24,29 @@ for _name in ("cv2", "mediapipe"):
 import zitaishibie as zt  # noqa: E402
 
 
+def _reset_runtime_state():
+    """清掉进程内缓存，避免一个用例的 token/实时窗口/标准缓存串到下一个用例。"""
+    zt._invalidate_token_cache()
+    with zt.alps_seq_lock:
+        zt.latest_alps_seq.clear()
+        zt.latest_alps_feature = None
+        zt._alps_sessions.clear()
+    with zt._eval_std_lock:
+        zt._eval_std_cache.clear()
+    with zt._REF_LOCK:
+        zt._REF_STORE.clear()
+    with zt._action_std_lock:
+        zt._ACTION_STD.clear()
+        zt._ACTION_STD_BUILT = False
+
+
+@pytest.fixture(autouse=True)
+def reset_runtime_state():
+    _reset_runtime_state()
+    yield
+    _reset_runtime_state()
+
+
 class FakeCursor:
     def __init__(self, conn):
         self.conn = conn

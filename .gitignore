@@ -7,6 +7,7 @@ venv/
 env/
 .pytest_cache/
 .mypy_cache/
+.ruff_cache/
 
 # ---- 环境变量 / 密钥(切勿提交) ----
 .env
@@ -21,6 +22,7 @@ credentials.*
 *.db
 *.sqlite3
 rehab_refs.json
+talma_refs.json
 backups/
 备份/
 

@@ -890,33 +890,43 @@
     <script type="module">
         // ===== A′ 客户端姿态估计: 在自己浏览器用 MediaPipe PoseLandmarker 检测, =====
         // 本地画骨架, 再把 landmark 发后端做判定。初始化失败则回退方案1(逐帧上传)。
-        (async () => {
-            try {
-                const { FilesetResolver, PoseLandmarker } = await import('/mediapipe/vision_bundle.mjs');
-                const vision = await FilesetResolver.forVisionTasks('/mediapipe');
-                const base = {
-                    baseOptions: { modelAssetPath: '/mediapipe/pose_landmarker_lite.task', delegate: 'GPU' },
-                    runningMode: 'VIDEO',
-                    numPoses: 1,
-                    minPoseDetectionConfidence: 0.5,
-                    minPosePresenceConfidence: 0.5,
-                    minTrackingConfidence: 0.5
-                };
+        // 懒加载: 只有用户进入“实时评估”才下载约 15MB 的 model + wasm，
+        // 首页/方案/动作库浏览不再为此付出首屏时间和流量。
+        let poseReadyPromise = null;
+        async function ensurePoseReady() {
+            if (poseReadyPromise) return poseReadyPromise;
+            poseReadyPromise = (async () => {
                 try {
-                    window.__mpPoseLandmarker = await PoseLandmarker.createFromOptions(vision, base);
-                } catch (gpuErr) {
-                    // GPU 后端不可用(部分安卓), 降级到 CPU
-                    console.warn('GPU 后端初始化失败, 降级 CPU', gpuErr);
-                    base.baseOptions.delegate = 'CPU';
-                    window.__mpPoseLandmarker = await PoseLandmarker.createFromOptions(vision, base);
+                    const { FilesetResolver, PoseLandmarker } = await import('/mediapipe/vision_bundle.mjs');
+                    const vision = await FilesetResolver.forVisionTasks('/mediapipe');
+                    const base = {
+                        baseOptions: { modelAssetPath: '/mediapipe/pose_landmarker_lite.task', delegate: 'GPU' },
+                        runningMode: 'VIDEO',
+                        numPoses: 1,
+                        minPoseDetectionConfidence: 0.5,
+                        minPosePresenceConfidence: 0.5,
+                        minTrackingConfidence: 0.5
+                    };
+                    try {
+                        window.__mpPoseLandmarker = await PoseLandmarker.createFromOptions(vision, base);
+                    } catch (gpuErr) {
+                        // GPU 后端不可用(部分安卓), 降级到 CPU
+                        console.warn('GPU 后端初始化失败, 降级 CPU', gpuErr);
+                        base.baseOptions.delegate = 'CPU';
+                        window.__mpPoseLandmarker = await PoseLandmarker.createFromOptions(vision, base);
+                    }
+                    window.__mpPoseReady = true;
+                    document.dispatchEvent(new Event('mp-pose-ready'));
+                    return true;
+                } catch (e) {
+                    console.error('MediaPipe 客户端姿态初始化失败, 回退方案1', e);
+                    window.__mpPoseReady = false;
+                    return false;
                 }
-                window.__mpPoseReady = true;
-                document.dispatchEvent(new Event('mp-pose-ready'));
-            } catch (e) {
-                console.error('MediaPipe 客户端姿态初始化失败, 回退方案1', e);
-                window.__mpPoseReady = false;
-            }
-        })();
+            })();
+            return poseReadyPromise;
+        }
+        window.ensurePoseReady = ensurePoseReady;
     </script>
 
     <script>
@@ -927,6 +937,14 @@
         let imageActionsLoaded = false;
         let currentUser = null;
         let currentToken = null;
+        // 每次启动摄像头生成一个随机会话 id：实时 ALPS 窗口/参考序列只属于这次
+        // 训练会话，多用户同时练、或停止后重开都不会把彼此/上次的骨架混进来。
+        function newPoseSessionId(){
+            return (window.crypto && typeof window.crypto.randomUUID === 'function')
+                ? window.crypto.randomUUID()
+                : ('s-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+        }
+        let poseSessionId = newPoseSessionId();
 
         function fetchWithAuth(url, options = {}) {
             options.headers = options.headers || {};
@@ -989,7 +1007,10 @@
         }
 
         async function logoutUser() {
-            clearAuthState();  // 清除登录态并跳转到 /login.html
+            try {
+                if (currentToken) await fetchWithAuth(`${API_BASE}/api/user/logout`, {method:'POST'});
+            } catch(e) { /* 离线也允许清除本地登录态 */ }
+            clearAuthState();  // 清除本地登录态并跳转到 /login.html
         }
 
         // 首页定制: 普通版(选问题->推荐方案/单独动作->实时/图片评估) + 定制版(AI对话壳)
@@ -1179,6 +1200,10 @@
             });
             document.getElementById(`${tabName}-tab`).classList.add('active');
             if (tabName !== 'core') stopCamera();   // 离开实时评估页自动关闭摄像头
+            // 进入实时评估页就开始后台加载姿态模型，等用户点“开始”时通常已就绪。
+            if (tabName === 'core' && typeof window.ensurePoseReady === 'function') {
+                window.ensurePoseReady();
+            }
             if (tabName === 'image' && !imageActionsLoaded) { loadImageActionSelect(); imageActionsLoaded = true; }
             if (tabName === 'more' && !actionListLoaded) { loadActionList(); actionListLoaded = true; }
         }
@@ -1324,17 +1349,66 @@
 
         // 统一评估结果入口: 记录 latestEvaluateResult 供"保存评估记录"使用,
         // 再渲染(此前新流程只渲染不记录, 导致保存按钮永远提示"请先完成动作评估")
-        function applyEvalResult(evalData) {
+        // 实时上报约 15 次/秒：把 DOM 重绘合并到最多 5 次/秒，内容未变不重绘；
+        // 语音只在动作或达标状态切换时播报，避免每帧 cancel + speak 造成卡顿。
+        const EVAL_RENDER_INTERVAL_MS = 200;
+        let _pendingEvalData;
+        let _evalRenderTimer = null;
+        let _lastEvalRenderAt = -Infinity;
+        let _lastEvalSig = null;
+        let _lastSpeechState = null;
+        let _lastSpeechAt = -Infinity;
+        let _lastEvalNotice = null;
+
+        function showEvalNotice(text) {
+            if (_lastEvalNotice === text) return;
+            _lastEvalNotice = text;
+            _lastEvalSig = null;
+            _pendingEvalData = undefined;   // 丢弃还没渲染的上一帧，避免旧结果盖住提示
             const el = document.getElementById('evaluate-result');
+            if (el) el.innerHTML = '<div>' + escapeHtml(text) + '</div>';
+        }
+
+        function evalResultSignature(d) {
+            return JSON.stringify([d.action_name, d.overall_standard, d.score, d.score_frame,
+                d.temporal_similarity, d.side_used, d.feedback,
+                (d.joint_evaluate || []).map(j => [j.joint, j.current_angle, j.is_standard, j.error_tip])]);
+        }
+
+        function flushEvalRender() {
+            _evalRenderTimer = null;
+            const evalData = _pendingEvalData;
+            _pendingEvalData = undefined;
+            if (evalData === undefined) return;
+            _lastEvalRenderAt = performance.now();
             if (!evalData) {
-                latestEvaluateResult = null;
-                if (el) el.innerHTML = '<div>⚠️ 未找到该动作的评估标准，请确认动作库中存在该动作</div>';
+                showEvalNotice('⚠️ 未找到该动作的评估标准，请确认动作库中存在该动作');
+                _lastSpeechState = null;
                 return;
             }
-            latestEvaluateResult = evalData;
+            const sig = evalResultSignature(evalData);
+            if (sig === _lastEvalSig) return;
+            _lastEvalSig = sig;
+            _lastEvalNotice = null;
             renderEvaluateResult({ data: evalData });
-            speakFeedback('动作' + evalData.action_name + '，' + evalData.score + '分，'
-                + (evalData.overall_standard ? '达标' : '未达标') + '。' + (evalData.feedback || ''));
+            const speechState = evalData.action_name + '|' + (evalData.overall_standard ? '1' : '0');
+            const now = performance.now();
+            if (speechState !== _lastSpeechState && now - _lastSpeechAt >= 1500) {
+                _lastSpeechState = speechState;
+                _lastSpeechAt = now;
+                speakFeedback('动作' + evalData.action_name + '，' + evalData.score + '分，'
+                    + (evalData.overall_standard ? '达标' : '未达标') + '。' + (evalData.feedback || ''));
+            }
+        }
+
+        function applyEvalResult(evalData) {
+            latestEvaluateResult = evalData || null;
+            _pendingEvalData = evalData || null;
+            _lastEvalNotice = null;
+            if (_evalRenderTimer !== null) return;
+            const elapsed = performance.now() - _lastEvalRenderAt;
+            const delay = Math.max(0, EVAL_RENDER_INTERVAL_MS - elapsed);
+            _evalRenderTimer = setTimeout(flushEvalRender, delay);
         }
 
         // ===== 可及性: 大字模式 / 语音播报(开关状态本地记忆) =====
@@ -1654,66 +1728,82 @@
             } catch(e) { resultEl.innerHTML = `❌ 保存出错：${e.message}`; }
         }
 
-        // ========== 方案1: 浏览器本地取流 + 逐帧分析 ==========
+        // ========== 实时评估循环: 浏览器本地取流 + 逐帧分析 ==========
         let cameraStream = null;
-        let analyzeTimer = null;
-        let rafId = null;            // 骨架连续渲染
-        let lastLandmarks = null;    // 最近一次骨架(供 tickLoop 持续绘制)
-        let frameSeq = 0;            // 帧序号(用于去重, 只采用最新帧)
-        let appliedSeq = 0;          // 已采用的最新帧序号
-        let lastDetectTs = 0;        // 上次检测时刻
-        let detecting = false;       // 客户端检测忙碌标记(避免重入)
+        let rafId = null;
+        let lastLandmarks = null;
+        let lastDetectTs = 0;
+        let detecting = false;          // 本地检测或本次判定请求仍在途
+        let serverFrameInFlight = false;
+        let cameraRunId = 0;            // 停止/重启后丢弃旧异步结果
+        const DETECT_INTERVAL_MS = 66;            // ~15fps
+        const SERVER_FALLBACK_INTERVAL_MS = 150;  // ~6.7fps
+        const SKELETON_CONNECTIONS = [[11,13],[13,15],[12,14],[14,16],[11,12],[23,24],
+            [23,25],[25,27],[24,26],[26,28],[11,23],[12,24],[27,29],[29,31],[28,30],[30,32]];
 
         async function startCamera(){
             if(!ensureLoggedIn()) return;
-            if(cameraStream){ if(!analyzeTimer) startAnalyzeLoop(); return; }
+            if(cameraStream) return;   // 已在运行或模型加载中，忽略重复点击
+            const startBtn = document.getElementById('camera-start-btn');
+            if(startBtn) startBtn.disabled = true;
+            const runId = ++cameraRunId;
             try{
-                cameraStream = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480},audio:false});
+                const stream = await navigator.mediaDevices.getUserMedia({video:{width:640,height:480},audio:false});
+                if(runId !== cameraRunId){ stream.getTracks().forEach(t=>t.stop()); return; }
+                cameraStream = stream;
+                poseSessionId = newPoseSessionId();
                 const video = document.getElementById('video-stream');
                 video.srcObject = cameraStream;
                 await video.play();
+                if(runId !== cameraRunId || !cameraStream) return;
                 document.getElementById('camera-start-btn').disabled = true;
                 document.getElementById('camera-stop-btn').disabled = false;
                 const se = document.getElementById('start-eval-btn'); if(se) se.disabled = true;
                 const te = document.getElementById('stop-eval-btn'); if(te) te.disabled = false;
                 document.getElementById('camera-placeholder').style.display = 'none';
-                document.getElementById('eval-status-indicator').className = 'eval-status running';
-                document.getElementById('eval-status-indicator').textContent = '评估中';
+                const status = document.getElementById('eval-status-indicator');
+                status.className = 'eval-status running';
+                status.textContent = '姿态模型加载中…';
+                let ready = false;
+                if(typeof window.ensurePoseReady === 'function'){
+                    try{ ready = await window.ensurePoseReady(); }catch(e){ ready = false; }
+                }
+                if(runId !== cameraRunId || !cameraStream) return;   // 加载期间已停止/切页
+                if(!ready) window.__mpPoseReady = false;
+                status.textContent = ready ? '评估中' : '评估中（服务端兼容模式）';
                 startAnalyzeLoop();
             }catch(e){
+                await stopCamera();
                 alert('无法打开摄像头：'+e.message);
-                document.getElementById('camera-start-btn').disabled = false;
             }
         }
 
         function startAnalyzeLoop(){
-            if(analyzeTimer) clearInterval(analyzeTimer);
-            analyzeTimer = null;
             if(rafId) cancelAnimationFrame(rafId);
+            rafId = null;
             lastDetectTs = 0;
+            detecting = false;
+            serverFrameInFlight = false;
+            _lastSpeechState = null;
+            _lastSpeechAt = -Infinity;
             tickLoop();
         }
 
-        // 统一 rAF 循环: 数据检测与绘制解耦。客户端模式(A′)本地检测; 否则回退方案1。
+        // 统一 rAF 循环：只在有新结果时绘制骨架；本帧检测/请求未结束时不再压入新请求，
+        // 避免 15fps 检测与慢网络叠加出越来越多的并发帧和乱序回包。
         function tickLoop(){
-            var c = document.getElementById('pose-canvas');
-            var video = document.getElementById('video-stream');
-            if(video && video.readyState>=2){
-                var now = performance.now();
+            const video = document.getElementById('video-stream');
+            if(video && video.readyState >= 2 && cameraStream){
+                const now = performance.now();
                 if(window.__mpPoseLandmarker){
-                    if(!detecting && (now - lastDetectTs)>=66){   // ~15fps 本地检测
+                    if(!detecting && (now - lastDetectTs) >= DETECT_INTERVAL_MS){
                         lastDetectTs = now;
                         detectLocally(video);
                     }
-                } else if((now - lastDetectTs)>=150){             // ~6fps 方案1回退
-                    lastDetectTs = now;
-                    submitFrameServer();
-                }
-                if(c && c.getContext){
-                    var ctx = c.getContext('2d');
-                    if(c.width && c.height){
-                        ctx.clearRect(0,0,c.width,c.height);
-                        if(lastLandmarks) drawSkeleton(ctx, lastLandmarks, c.width, c.height);
+                } else if(window.__mpPoseReady === false){
+                    if(!serverFrameInFlight && (now - lastDetectTs) >= SERVER_FALLBACK_INTERVAL_MS){
+                        lastDetectTs = now;
+                        submitFrameServer();
                     }
                 }
             }
@@ -1721,89 +1811,118 @@
         }
 
         async function detectLocally(video){
+            if(detecting) return;
             detecting = true;
+            const runId = cameraRunId;
             try{
-                var res = await window.__mpPoseLandmarker.detectForVideo(video, performance.now());
-                var lms = res.landmarks && res.landmarks[0];
-                if(lms && lms.length){
-                    var arr = lms.map(p=>[p.x,p.y,p.z]);
-                    lastLandmarks = arr;   // 直接使用检测结果, 不做插值
-                    var canvas = document.getElementById('pose-canvas');
-                    if(canvas && video.videoWidth){ canvas.width = video.videoWidth; canvas.height = video.videoHeight; }
-                    // landmark 发后端判定(轻量, 往返快)
-                    var actionName = document.getElementById('action-name').value;
-                    var body = JSON.stringify({landmarks:arr, action_name:actionName||null, side:getSelectedSide()});
-                    fetchWithAuth(`${API_BASE}/api/pose/analyze_landmarks`, {method:'POST', headers:{'Content-Type':'application/json'}, body:body})
-                        .then(r=>r.json()).then(j=>{
-                            if(j.code===200 && j.data) applyEvalResult(j.data.eval);
-                        }).catch(function(){});
-                } else {
+                const res = await window.__mpPoseLandmarker.detectForVideo(video, performance.now());
+                if(runId !== cameraRunId || !cameraStream) return;
+                const lms = res.landmarks && res.landmarks[0];
+                if(!lms || !lms.length){
                     lastLandmarks = null;
-                    document.getElementById('evaluate-result').innerHTML = '<div>未检测到人体姿态</div>';
+                    drawSkeleton(null);
+                    showEvalNotice('未检测到人体姿态');
+                    return;
                 }
-            }catch(e){ /* 单帧失败忽略 */ }
+                const arr = lms.map(p => [p.x, p.y, p.z]);
+                lastLandmarks = arr;
+                drawSkeleton(arr);
+                const actionName = document.getElementById('action-name').value;
+                // include_alps:false 只回评估需要的角度/评分，不回传两份 294 维特征；
+                // session_id 让后端把实时窗口按这次训练会话隔离。
+                const body = JSON.stringify({landmarks:arr, action_name:actionName||null,
+                    side:getSelectedSide(), session_id:poseSessionId, include_alps:false});
+                const r = await fetchWithAuth(`${API_BASE}/api/pose/analyze_landmarks`, {
+                    method:'POST', headers:{'Content-Type':'application/json'}, body:body});
+                const j = await r.json();
+                if(runId === cameraRunId && cameraStream && j.code === 200 && j.data){
+                    applyEvalResult(j.data.eval);
+                }
+            }catch(e){ /* 单帧失败忽略，下一帧再试 */ }
             finally{ detecting = false; }
         }
 
         async function submitFrameServer(){
-            // 方案1回退: 逐帧上传图片到服务器推理(含并发去重)
+            // 方案1回退：逐帧上传图片到服务器推理；同一时刻最多一帧在途。
+            if(serverFrameInFlight) return;
             const video = document.getElementById('video-stream');
             const canvas = document.getElementById('pose-canvas');
-            if(!video || video.readyState < 2) return;
+            if(!video || !cameraStream || video.readyState < 2) return;
             const w = video.videoWidth, h = video.videoHeight;
             if(!w || !h) return;
-            canvas.width = w; canvas.height = h;
-            var cap = document.getElementById('frame-cap');
-            if(!cap){ cap = document.createElement('canvas'); cap.id='frame-cap'; cap.style.display='none'; document.body.appendChild(cap); }
-            cap.width = w; cap.height = h;
-            cap.getContext('2d').drawImage(video, 0, 0, w, h);
-            const blob = await new Promise(r=>cap.toBlob(r,'image/jpeg',0.7));
-            if(!blob) return;
-            const fd = new FormData();
-            fd.append('file', blob, 'frame.jpg');
-            const actionName = document.getElementById('action-name').value;
-            if(actionName) fd.append('action_name', actionName);
-            var sideSel = getSelectedSide();
-            if(sideSel) fd.append('side', sideSel);
-            var seq = ++frameSeq;
+            serverFrameInFlight = true;
+            const runId = cameraRunId;
             try{
+                if(canvas && (canvas.width !== w || canvas.height !== h)){ canvas.width = w; canvas.height = h; }
+                let cap = document.getElementById('frame-cap');
+                if(!cap){ cap = document.createElement('canvas'); cap.id='frame-cap'; cap.style.display='none'; document.body.appendChild(cap); }
+                if(cap.width !== w || cap.height !== h){ cap.width = w; cap.height = h; }
+                cap.getContext('2d').drawImage(video, 0, 0, w, h);
+                const blob = await new Promise(r => cap.toBlob(r, 'image/jpeg', 0.7));
+                if(!blob || runId !== cameraRunId || !cameraStream) return;
+                const fd = new FormData();
+                fd.append('file', blob, 'frame.jpg');
+                const actionName = document.getElementById('action-name').value;
+                if(actionName) fd.append('action_name', actionName);
+                const sideSel = getSelectedSide();
+                if(sideSel) fd.append('side', sideSel);
+                fd.append('session_id', poseSessionId);
+                fd.append('include_alps', 'false');
                 const res = await fetchWithAuth(`${API_BASE}/api/pose/analyze_frame`, {method:'POST', body:fd});
                 const j = await res.json();
-                if(seq > appliedSeq){
-                    appliedSeq = seq;
-                    if(j.code===200){
-                        lastLandmarks = j.data.landmarks;
-                        applyEvalResult(j.data.eval);
-                    } else {
-                        lastLandmarks = null;
-                        document.getElementById('evaluate-result').innerHTML = '<div>未检测到人体姿态</div>';
-                    }
+                if(runId !== cameraRunId || !cameraStream) return;
+                if(j.code === 200){
+                    lastLandmarks = j.data.landmarks;
+                    drawSkeleton(lastLandmarks);
+                    applyEvalResult(j.data.eval);
+                } else {
+                    lastLandmarks = null;
+                    drawSkeleton(null);
+                    showEvalNotice('未检测到人体姿态');
                 }
             }catch(e){ /* 单帧失败忽略 */ }
+            finally{ serverFrameInFlight = false; }
         }
 
-        function drawSkeleton(ctx, landmarks, w, h){
+        function drawSkeleton(landmarks){
+            const video = document.getElementById('video-stream');
+            const canvas = document.getElementById('pose-canvas');
+            if(!canvas || !video) return;
+            const w = video.videoWidth || canvas.width;
+            const h = video.videoHeight || canvas.height;
+            if(!w || !h) return;
+            // 只在视频尺寸变化时改 canvas.width/height（赋值会重置整个画布状态）。
+            if(canvas.width !== w || canvas.height !== h){ canvas.width = w; canvas.height = h; }
+            const ctx = canvas.getContext('2d');
+            if(!ctx) return;
+            ctx.clearRect(0, 0, w, h);
             if(!landmarks) return;
-            // 与镜像视频对齐: 水平翻转 x
-            const pt = i => landmarks[i] ? [(1-landmarks[i][0])*w, landmarks[i][1]*h] : null;
-            const conn = [[11,13],[13,15],[12,14],[14,16],[11,12],[23,24],[23,25],[25,27],[24,26],[26,28],[11,23],[12,24],[27,29],[29,31],[28,30],[30,32]];
-            ctx.strokeStyle='#00ff00'; ctx.lineWidth=2;
-            for(const [a,b] of conn){ const pa=pt(a), pb=pt(b); if(pa&&pb){ ctx.beginPath(); ctx.moveTo(pa[0],pa[1]); ctx.lineTo(pb[0],pb[1]); ctx.stroke(); } }
-            ctx.fillStyle='#ffee00';
-            for(let i=0;i<landmarks.length;i++){ const p=pt(i); if(p){ ctx.beginPath(); ctx.arc(p[0],p[1],3,0,Math.PI*2); ctx.fill(); } }
+            // 与镜像视频对齐：水平翻转 x；所有连线一次 beginPath/stroke，圆点一次 fill。
+            const pts = landmarks.map(p => [(1 - p[0]) * w, p[1] * h]);
+            ctx.strokeStyle = '#00ff00'; ctx.lineWidth = 2;
+            ctx.beginPath();
+            for(const [a,b] of SKELETON_CONNECTIONS){
+                if(pts[a] && pts[b]){ ctx.moveTo(pts[a][0], pts[a][1]); ctx.lineTo(pts[b][0], pts[b][1]); }
+            }
+            ctx.stroke();
+            ctx.fillStyle = '#ffee00';
+            ctx.beginPath();
+            for(const p of pts){ if(p){ ctx.moveTo(p[0] + 3, p[1]); ctx.arc(p[0], p[1], 3, 0, Math.PI * 2); } }
+            ctx.fill();
         }
 
         async function stopCamera(){
+            cameraRunId++;   // 使仍在途的检测/请求结果失效
             if(cameraStream){ cameraStream.getTracks().forEach(t=>t.stop()); cameraStream=null; }
-            if(analyzeTimer){ clearInterval(analyzeTimer); analyzeTimer=null; }
             if(rafId){ cancelAnimationFrame(rafId); rafId=null; }
             lastLandmarks = null;
             lastDetectTs = 0;
             detecting = false;
+            serverFrameInFlight = false;
             const video = document.getElementById('video-stream');
             if(video) video.srcObject = null;
             const canvas = document.getElementById('pose-canvas');
-            if(canvas){ canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height); }
+            if(canvas){ const ctx = canvas.getContext('2d'); if(ctx) ctx.clearRect(0, 0, canvas.width, canvas.height); }
             document.getElementById('camera-start-btn').disabled = false;
             document.getElementById('camera-stop-btn').disabled = true;
             document.getElementById('camera-placeholder').style.display = 'block';

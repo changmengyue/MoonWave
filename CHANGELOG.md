@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### 性能
+- ALPS 成对余弦/DTW 在 numpy 可用时向量化，并复用对称矩阵与左右子矩阵；纯 Python 回退保持结果等价。本机微基准 `dtw_align` 40×40 约 45 ms → 1.3 ms，完整评估热路径约 50 ms → 2.7 ms（详见 `docs/PERFORMANCE.md`）。
+- 前端姿态模型与 wasm（约 15 MB）改为进入「实时评估」时才按需加载；后端 `cv2` / `mediapipe` 延迟到图片评估/逐帧回退首次调用时初始化（本机冷 import 中位数约 15 s → 0.65 s）。
+- 新前端每帧不再回传两份 ALPS 特征（`include_alps:false`），单帧响应约 11.4 KB → 1 KB；增加 gzip 压缩 HTML/JSON，二进制姿态资产显式跳过压缩。
+- 评估结果 DOM 合并到最多 5 次/秒并去重，语音只在达标状态切换时播报；骨架只在拿到新结果时批量绘制；本地检测与服务器回退都加了请求在途保护。
+- 实时窗口隔离后只复制快照、裁剪/降采样移出锁并用 numpy 加速；token 校验增加 30 秒短缓存，避免每帧查库；动作库写入后失效标准目标缓存。
+
+### 新增
+- `POST /api/user/logout`：真正撤销数据库 token 并立即清缓存；前端退出时调用。
+- `/mediapipe/*` 白名单静态路由：本地直接启动 FastAPI 也能按正确 MIME 提供前端姿态资产。
+- `benchmarks/bench_hotpath.py` 可复现热路径基准；`tests/frontend_runtime.test.mjs`（Node 无依赖 vm 测试）覆盖合并重绘、在途保护与按需加载。
+
+### 修复
+- 多人同时实时训练时共用同一 ALPS 滚动窗口导致互相串帧/串模板：新前端生成 `session_id`，后端按会话隔离（带 TTL 与容量上限）；不带 `session_id` 的旧客户端保留兼容路径。
+- 显式传入的 `patient` 序列此前未降采样，长序列会让 DTW 明显变慢；现在统一限制到 40 帧，并给原始序列设 600 帧上限。
+- `analyze_landmarks` 校验 NaN/Infinity 与不完整坐标；参考模板 JSON 改为加锁 + 临时文件原子替换。
+
+### 安全
+- 密码哈希从单轮加盐 SHA-256 升级为 PBKDF2-HMAC-SHA256（默认 60 万次、恒定时间比较）；旧哈希在登录成功后透明升级，老用户无需重置密码。
+- 修改用户名、退出登录会立即清除 token 缓存；`talma_refs.json` / `.ruff_cache/` 加入 `.gitignore`。
+
 ### 计划中
 - 完善 README 截图与演示。
 - 增加更多接口级自动化测试。

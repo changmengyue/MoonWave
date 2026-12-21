@@ -1,9 +1,15 @@
 """用户注册 / 登录 / Token 鉴权。"""
 
+import hashlib
+
 import pymysql
 import pytest
 
 import zitaishibie as zt
+
+
+def _legacy_hash(password, salt="legacy-salt"):
+    return f"{salt}${hashlib.sha256((salt + password).encode('utf-8')).hexdigest()}"
 
 
 def test_register_success(client, db):
@@ -50,6 +56,30 @@ def test_login_issues_token(client, db):
     assert any("REPLACE INTO user_tokens" in sql for sql in db.executed)
 
 
+def test_password_hash_is_pbkdf2_and_legacy_still_verifies():
+    stored = zt.hash_password("pw123")
+    assert stored.startswith("pbkdf2_sha256$")
+    assert "pw123" not in stored
+    assert zt.verify_password("pw123", stored)
+    assert not zt.verify_password("wrong", stored)
+    assert not zt._needs_password_rehash(stored)
+    assert zt.verify_password("correct", _legacy_hash("correct"))
+
+
+def test_login_upgrades_legacy_password_hash(client, db):
+    db.push((_legacy_hash("correct"),))          # SELECT password_hash（旧格式）
+    db.push()                                    # UPDATE users SET password_hash
+    db.push()                                    # REPLACE INTO user_tokens
+    r = client.post("/api/user/login", json={"username": "alice", "password": "correct"})
+    assert r.json()["code"] == 200, r.json()
+    updates = [(sql, params) for sql, params in db.sql_log
+               if "UPDATE users SET password_hash" in sql]
+    assert len(updates) == 1
+    new_hash = updates[0][1][0]
+    assert new_hash.startswith("pbkdf2_sha256$")
+    assert zt.verify_password("correct", new_hash)
+
+
 def test_user_info_requires_token(client, db):
     r = client.get("/api/user/info")
     assert r.json()["code"] == 401
@@ -92,3 +122,15 @@ def test_update_rejects_oversized_avatar(client, db):
     )
     assert r.json()["code"] == 400
     assert "过大" in r.json()["message"]
+
+
+def test_logout_revokes_token_and_cache(client, db):
+    db.push(("alice", None))
+    headers = {"Authorization": "Bearer test-token"}
+    assert client.get("/api/user/info", headers=headers).json()["code"] == 200
+    assert "test-token" in zt._token_cache
+    r = client.post("/api/user/logout", headers=headers)
+    assert r.json()["code"] == 200
+    assert any("DELETE FROM user_tokens" in sql for sql in db.executed)
+    assert "test-token" not in zt._token_cache
+    assert client.get("/api/user/info", headers=headers).json()["code"] == 401

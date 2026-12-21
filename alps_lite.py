@@ -10,8 +10,8 @@ TALMA-on-ALPS —— 轻量版 (纯 Python 标准库, 零额外依赖)
              —— 在允许的时间弯曲下对齐两条姿态序列, 并可选地对
                "偏离线性/锚点比例" 的路径施加软惩罚。
 
-仅依赖标准库 (math / json / itertools), 因此可直接在 2C4G 服务器
-或本项目环境运行, 不引入 numpy/matplotlib/scikit-learn。
+纯 Python 标准库即可运行；检测到 numpy 时自动用向量化加速（可选，
+不装 numpy 也能得到同样结果），不引入 matplotlib/scikit-learn。
 
 用法(在项目里):
     from alps_lite import compute_alps_feature, sequence_features, dtw_align, evaluate_segment
@@ -20,6 +20,11 @@ TALMA-on-ALPS —— 轻量版 (纯 Python 标准库, 零额外依赖)
 """
 
 import math
+
+try:  # 可选加速: 有 numpy 时成对余弦用矩阵乘法; 没装时下面的纯 Python 路径照常可用
+    import numpy as _np
+except Exception:  # pragma: no cover - 取决于运行环境
+    _np = None
 
 
 # ---------------- MediaPipe 33 点关键点索引 ----------------
@@ -67,15 +72,27 @@ def _cos(a, b):
 
 def _limb_vectors(landmarks):
     """由 33 点 landmark 计算每类(全身/左/右)的归一化肢体向量列表。"""
-    out = {}
-    for name, edges in _EDGES.items():
-        vecs = []
-        for a, b in edges:
-            ax, ay, az = landmarks[a][0], landmarks[a][1], landmarks[a][2]
-            bx, by, bz = landmarks[b][0], landmarks[b][1], landmarks[b][2]
-            vecs.append(_norm((bx - ax, by - ay, bz - az)))
-        out[name] = vecs
-    return out
+    full = _full_limb_vectors(landmarks)
+    # 左/右是全身边集的子集: 直接按下标取, 不再重复归一化 14 条边。
+    return {
+        "full": full,
+        "left": [full[i] for i in _LEFT_FULL_INDICES],
+        "right": [full[i] for i in _RIGHT_FULL_INDICES],
+    }
+
+
+def _full_limb_vectors(landmarks):
+    vecs = []
+    for a, b in _EDGES["full"]:
+        ax, ay, az = landmarks[a][0], landmarks[a][1], landmarks[a][2]
+        bx, by, bz = landmarks[b][0], landmarks[b][1], landmarks[b][2]
+        vecs.append(_norm((bx - ax, by - ay, bz - az)))
+    return vecs
+
+
+_FULL_EDGES = _EDGES["full"]
+_LEFT_FULL_INDICES = tuple(i for i, edge in enumerate(_FULL_EDGES) if edge in set(_EDGES["left"]))
+_RIGHT_FULL_INDICES = tuple(i for i, edge in enumerate(_FULL_EDGES) if edge in set(_EDGES["right"]))
 
 
 def compute_alps_matrix(vecs):
@@ -83,8 +100,13 @@ def compute_alps_matrix(vecs):
     n = len(vecs)
     M = [[0.0] * n for _ in range(n)]
     for i in range(n):
-        for j in range(n):
-            M[i][j] = round(_cos(vecs[i], vecs[j]), 6)
+        # 余弦矩阵是对称的: 只算上三角, 下半直接镜像。对角照旧算 _cos(v, v),
+        # 这样零向量退化为 0.0、单位向量舍入到 1.0 的旧行为都保持不变。
+        M[i][i] = round(_cos(vecs[i], vecs[i]), 6)
+        for j in range(i + 1, n):
+            value = round(_cos(vecs[i], vecs[j]), 6)
+            M[i][j] = value
+            M[j][i] = value
     return M
 
 
@@ -97,15 +119,19 @@ def compute_alps_feature(landmarks):
         "feature": 展平成 1 维列表(全身+左+右),   # 排序稳定, 可直接做相似度
     }
     """
-    vecs = _limb_vectors(landmarks)
+    full_vecs = _full_limb_vectors(landmarks)
+    full_mat = compute_alps_matrix(full_vecs)
+    # left/right 是 full 剔除对侧后的子矩阵, 不必把同样的夹角再算一遍。
+    left_mat = [[full_mat[i][j] for j in _LEFT_FULL_INDICES] for i in _LEFT_FULL_INDICES]
+    right_mat = [[full_mat[i][j] for j in _RIGHT_FULL_INDICES] for i in _RIGHT_FULL_INDICES]
     feat = []
-    mat = {}
-    for k in ("full", "left", "right"):
-        M = compute_alps_matrix(vecs[k])
-        mat[k] = M
-        for row in M:
-            feat.extend(row)
-    return {"full": mat["full"], "left": mat["left"], "right": mat["right"], "feature": feat}
+    for row in full_mat:
+        feat.extend(row)
+    for row in left_mat:
+        feat.extend(row)
+    for row in right_mat:
+        feat.extend(row)
+    return {"full": full_mat, "left": left_mat, "right": right_mat, "feature": feat}
 
 
 def sequence_features(frames):
@@ -130,6 +156,56 @@ def _cos1(a, b):
     return s / (na * nb)
 
 
+def _pure_pairwise_cosines(a, b):
+    """m×n 成对余弦(纯 Python 回退)。把每个向量的模长各算一次, 不再每对重算。"""
+    b_norms = [math.sqrt(sum(x * x for x in v)) for v in b]
+    out = []
+    for va in a:
+        na = math.sqrt(sum(x * x for x in va))
+        if na == 0.0:
+            out.append([0.0] * len(b))
+            continue
+        row = []
+        for vb, nb in zip(b, b_norms):
+            if nb == 0.0:
+                row.append(0.0)
+            else:
+                s = sum(x * y for x, y in zip(va, vb))
+                row.append(s / (na * nb))
+        out.append(row)
+    return out
+
+
+def _pairwise_cosines(a, b):
+    """a 中每帧与 b 中每帧的余弦相似度矩阵(m×n)。"""
+    if _np is not None:
+        A = _np.asarray(a, dtype=_np.float64)
+        B = _np.asarray(b, dtype=_np.float64)
+        na = _np.sqrt(_np.einsum("ij,ij->i", A, A))
+        nb = _np.sqrt(_np.einsum("ij,ij->i", B, B))
+        # 零向量不参与归一化, 保留 0 行 → 余弦 0.0 → 成本 1.0, 与 _cos1 回退一致。
+        A = _np.divide(A, na[:, None], out=_np.zeros_like(A), where=na[:, None] != 0)
+        B = _np.divide(B, nb[:, None], out=_np.zeros_like(B), where=nb[:, None] != 0)
+        return (A @ B.T).tolist()
+    return _pure_pairwise_cosines(a, b)
+
+
+def _paired_cosines(a, b):
+    """a[i] 与 b[i] 的逐帧余弦(只取前 min(len(a), len(b)) 对)。"""
+    k = min(len(a), len(b))
+    if k == 0:
+        return []
+    if _np is not None:
+        A = _np.asarray(a[:k], dtype=_np.float64)
+        B = _np.asarray(b[:k], dtype=_np.float64)
+        na = _np.sqrt(_np.einsum("ij,ij->i", A, A))
+        nb = _np.sqrt(_np.einsum("ij,ij->i", B, B))
+        dot = _np.einsum("ij,ij->i", A, B)
+        den = na * nb
+        return _np.divide(dot, den, out=_np.zeros_like(dot), where=den != 0).tolist()
+    return [_cos1(a[i], b[i]) for i in range(k)]
+
+
 # ---------------- TALMA: 自适应软约束 DTW ----------------
 def dtw_align(a, b, penalty=0.0, anchors=None, diagonal=None):
     """
@@ -145,12 +221,17 @@ def dtw_align(a, b, penalty=0.0, anchors=None, diagonal=None):
     """
     m, n = len(a), len(b)
     anchors = anchors if anchors else _uniform_anchors(m)
-    costs = [[1.0 - _cos1(a[i], b[j]) for j in range(n)] for i in range(m)]
+    cosines = _pairwise_cosines(a, b)
+    costs = [[1.0 - value for value in row] for row in cosines]
     D = [[float("inf")] * n for _ in range(m)]
     prev = [[None] * n for _ in range(m)]
     D[0][0] = costs[0][0]
+    n_div = max(n, 1)
+    m_div = max(m, 1)
 
     for i in range(m):
+        expected_row_j = anchors[i] * (n - 1)
+        row_diagonal_base = i / m_div
         for j in range(n):
             if i == 0 and j == 0:
                 continue
@@ -161,7 +242,11 @@ def dtw_align(a, b, penalty=0.0, anchors=None, diagonal=None):
                 if 0 <= pi < m and 0 <= pj < n and D[pi][pj] < best:
                     best = D[pi][pj]
                     bk = (pi, pj)
-            pen = _penalty(i, j, m, n, anchors, penalty, diagonal)
+            pen = 0.0
+            if penalty > 0.0:
+                pen += abs(j - expected_row_j) / n_div * penalty
+            if diagonal:
+                pen += abs(row_diagonal_base - j / n_div) * diagonal
             D[i][j] = best + costs[i][j] + pen
             prev[i][j] = bk
 
@@ -214,7 +299,7 @@ def similarity(a, b, top_percent=None):
     """整体/ Top-N% 平均余弦相似度, 返回 0~1。"""
     if not a or not b:
         return 0.0
-    s = [_cos1(a[i], b[min(i, len(b) - 1)]) for i in range(min(len(a), len(b)))]
+    s = _paired_cosines(a, b)
     if top_percent:
         k = max(1, int(len(s) * top_percent))
         s = sorted(s, reverse=True)[:k]

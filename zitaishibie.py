@@ -317,8 +317,9 @@ def verify_password(password: str, stored: str) -> bool:
                 "sha256", password.encode("utf-8"), salt_text.encode("utf-8"), int(iterations))
             return hmac.compare_digest(digest.hex(), expected)
         salt, stored_hash = stored.split('$', 1)
-        # codeql[py/weak-sensitive-data-hashing] -- 仅校验旧账号，登录成功后立即升级为 PBKDF2
-        legacy = hashlib.sha256((salt + password).encode('utf-8')).hexdigest()
+        # 仅用于校验旧账号；校验成功后 _needs_password_rehash 会立即升级为 PBKDF2。
+        # codeql[py/weak-sensitive-data-hashing]
+        legacy = hashlib.sha256((salt + password).encode('utf-8')).hexdigest()  # codeql[py/weak-sensitive-data-hashing]
         return hmac.compare_digest(legacy, stored_hash)
     except Exception:
         return False

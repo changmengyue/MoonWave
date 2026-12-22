@@ -1,15 +1,13 @@
 """用户注册 / 登录 / Token 鉴权。"""
 
-import hashlib
-
 import pymysql
 import pytest
 
 import zitaishibie as zt
 
 
-def _legacy_hash(password, salt="legacy-salt"):
-    return f"{salt}${hashlib.sha256((salt + password).encode('utf-8')).hexdigest()}"
+# 旧版格式 sha256("legacy-salt" + "correct") 的固定测试向量；生产代码仍能校验并升级旧哈希。
+LEGACY_CORRECT_HASH = "legacy-salt$c3107a6d3712521a2d1f88cf60e430bbf87edc11867ad439ea5b97fb71fbcf06"
 
 
 def test_register_success(client, db):
@@ -63,11 +61,11 @@ def test_password_hash_is_pbkdf2_and_legacy_still_verifies():
     assert zt.verify_password("pw123", stored)
     assert not zt.verify_password("wrong", stored)
     assert not zt._needs_password_rehash(stored)
-    assert zt.verify_password("correct", _legacy_hash("correct"))
+    assert zt.verify_password("correct", LEGACY_CORRECT_HASH)
 
 
 def test_login_upgrades_legacy_password_hash(client, db):
-    db.push((_legacy_hash("correct"),))          # SELECT password_hash（旧格式）
+    db.push((LEGACY_CORRECT_HASH,))              # SELECT password_hash（旧格式）
     db.push()                                    # UPDATE users SET password_hash
     db.push()                                    # REPLACE INTO user_tokens
     r = client.post("/api/user/login", json={"username": "alice", "password": "correct"})

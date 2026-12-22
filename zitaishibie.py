@@ -317,6 +317,7 @@ def verify_password(password: str, stored: str) -> bool:
                 "sha256", password.encode("utf-8"), salt_text.encode("utf-8"), int(iterations))
             return hmac.compare_digest(digest.hex(), expected)
         salt, stored_hash = stored.split('$', 1)
+        # codeql[py/weak-sensitive-data-hashing] -- 仅校验旧账号，登录成功后立即升级为 PBKDF2
         legacy = hashlib.sha256((salt + password).encode('utf-8')).hexdigest()
         return hmac.compare_digest(legacy, stored_hash)
     except Exception:
@@ -811,7 +812,8 @@ def logout_user(request: Request):
         c.execute("DELETE FROM user_tokens WHERE token = %s", (token,))
         conn.close()
     except Exception as e:
-        return {"code": 500, "message": f"退出失败：{str(e)}", "data": None}
+        print(f"退出失败：{e}")
+        return {"code": 500, "message": "退出失败，请稍后重试", "data": None}
     with _token_cache_lock:
         _token_cache.pop(token, None)
     return {"code": 200, "message": "已退出", "data": None}
@@ -1234,8 +1236,8 @@ def analyze_landmarks(payload: dict, request: Request):
         include_alps = payload.get("include_alps", True) is not False
         try:
             pts = _coerce_landmark_points(lms)
-        except ValueError as exc:
-            return {"code": 400, "message": str(exc), "data": None}
+        except ValueError:
+            return {"code": 400, "message": "landmarks 需为 33 个有限数值 [x,y,z]", "data": None}
 
         def coords(idx):
             return [pts[idx][0], pts[idx][1]]   # 归一化坐标算角度与像素一致(角度对缩放不变)
@@ -1311,7 +1313,7 @@ def _save_refs_locked():
             if os.path.exists(tmp_path):
                 os.remove(tmp_path)
         except OSError:
-            pass
+            pass  # 清理临时文件失败不影响已写入/未写入的结果
 
 
 def _save_refs():
@@ -1335,7 +1337,7 @@ def _load_refs():
                 with open(_REF_FILE, "r", encoding="utf-8") as f:
                     _REF_STORE = json.load(f)
         except Exception:
-            pass
+            pass  # 参考模板文件缺失或损坏时按“无模板”启动
 
 
 # 方案2: 从 rehab_action_lib 的 standard_pose 为每个动作推导"标准目标", 让判定从第一次就有基准
@@ -1427,7 +1429,8 @@ def _alps_augment(action_name, is_standard, base_score, username=None, session_i
     }
     try:
         # 方案2: 从动作库为标准推导/预置每个动作的标准目标(判定从第一次就有基准)
-        _build_action_standards()
+        if not _ACTION_STD_BUILT:
+            _build_action_standards()
         out["standard"] = _ACTION_STD.get(action_name)
         # 锁内只做 O(1) 的窗口快照，耗时的裁剪/降采样放到锁外，避免阻塞收帧。
         feat, raw_seq = _alps_snapshot(session_id)
@@ -1728,14 +1731,15 @@ def evaluate_action(req: EvaluateRequest, request: Request):
 # ========== 静态文件白名单(不再把整个项目目录暴露为站点) ==========
 _ALLOWED_STATIC = {"index.html", "login.html", "logo1.jpg"}
 # 本地直接 `python zitaishibie.py` 时也把前端姿态资产按白名单发给浏览器；
-# 文件名精确匹配，不允许子路径/路径穿越。生产环境仍可由 nginx 直接托管。
+# 字典 key 精确匹配请求文件名，真正参与拼路径的是这里写死的常量文件名，
+# 用户输入不会进入文件系统路径。生产环境仍可由 nginx 直接托管。
 _ALLOWED_MEDIAPIPE = {
-    "vision_bundle.mjs": "application/javascript",
-    "vision_wasm_internal.js": "application/javascript",
-    "vision_wasm_internal.wasm": "application/wasm",
-    "vision_wasm_nosimd_internal.js": "application/javascript",
-    "vision_wasm_nosimd_internal.wasm": "application/wasm",
-    "pose_landmarker_lite.task": "application/octet-stream",
+    "vision_bundle.mjs": ("vision_bundle.mjs", "application/javascript"),
+    "vision_wasm_internal.js": ("vision_wasm_internal.js", "application/javascript"),
+    "vision_wasm_internal.wasm": ("vision_wasm_internal.wasm", "application/wasm"),
+    "vision_wasm_nosimd_internal.js": ("vision_wasm_nosimd_internal.js", "application/javascript"),
+    "vision_wasm_nosimd_internal.wasm": ("vision_wasm_nosimd_internal.wasm", "application/wasm"),
+    "pose_landmarker_lite.task": ("pose_landmarker_lite.task", "application/octet-stream"),
 }
 
 def _serve_static(name: str):
@@ -1768,9 +1772,13 @@ def serve_logo():
 
 @app.get("/mediapipe/{filename}")
 def serve_mediapipe(filename: str):
-    media_type = _ALLOWED_MEDIAPIPE.get(filename)
-    path = os.path.join(BASE_DIR, "mediapipe", filename) if media_type else ""
-    if not media_type or not os.path.isfile(path):
+    allowed = _ALLOWED_MEDIAPIPE.get(filename)
+    if allowed is None:
+        return JSONResponse(status_code=404,
+                            content={"code": 404, "message": "Not Found", "data": None})
+    stored_name, media_type = allowed
+    path = os.path.join(BASE_DIR, "mediapipe", stored_name)
+    if not os.path.isfile(path):
         return JSONResponse(status_code=404,
                             content={"code": 404, "message": "Not Found", "data": None})
     # wasm/模型是二进制大文件：identity 告诉 GZipMiddleware 不要每次压缩，长缓存可减少重拉。

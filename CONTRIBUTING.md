@@ -58,9 +58,12 @@ python test_alps_lite.py
 pip install -r requirements-dev.txt
 python -m pytest
 ruff check .
+node --test tests/frontend_runtime.test.mjs   # 有 Node 18+ 时 pytest 也会自动执行
 ```
 
-提 PR 前请确保这三条都过；CI 会跑同样的命令。
+提 PR 前请确保这些都过；CI 会跑同样的命令。涉及性能的改动建议附上
+`python benchmarks/bench_hotpath.py --repeat 10` 的前后中位数（同机对比，说明环境），
+并先读 [docs/PERFORMANCE.md](docs/PERFORMANCE.md) 里的边界说明。
 
 ## 代码规范
 

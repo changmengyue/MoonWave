@@ -38,11 +38,11 @@ MoonWave（月波康复）是一个全栈的「AI 运动康复指导」Web 应�
 
 | 层 | 技术 |
 |---|---|
-| 前端 | 原生 HTML / CSS / JavaScript（单页），MediaPipe Tasks-Vision（自托管） |
+| 前端 | 原生 HTML / CSS / JavaScript（单页），MediaPipe Tasks-Vision（自托管，按需加载） |
 | 后端 | FastAPI + Uvicorn，Pydantic |
 | 数据库 | MySQL / MariaDB（PyMySQL） |
 | 姿态估计 | MediaPipe Pose（浏览器端；服务端为回退方案） |
-| 时序算法 | 自研 ALPS 描述子 + DTW（`alps_lite.py`，纯标准库、零依赖） |
+| 时序算法 | 自研 ALPS 描述子 + DTW（`alps_lite.py`，纯标准库可运行；有 numpy 时自动向量化加速） |
 
 ## 架构要点
 
@@ -62,6 +62,8 @@ MoonWave（月波康复）是一个全栈的「AI 运动康复指导」Web 应�
 - **A′ 方案**：把最重的推理放在用户浏览器，只上传 33 个关键点，服务器压力与带宽都很小；带 GPU→CPU 降级。
 - **回退链路**：若浏览器端初始化失败，自动回退到「逐帧上传图片 → 服务端推理」。
 - **参考模板按用户隔离**：DTW 的参考模板按 `用户::动作` 存储，不跨用户共享。
+- **按需加载**：约 15 MB 的前端姿态资产只在进入「实时评估」时才下载；后端 `cv2` / `mediapipe` 也只在图片评估或逐帧回退首次用到时加载。
+- **实时窗口按会话隔离 + 热路径加速**：实时 ALPS 窗口按 `session_id` 隔离；DTW 在有 numpy 时向量化、无 numpy 时自动回退纯 Python（结果等价）。本机实测与复现方法见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 
 ## 目录结构
 
@@ -76,6 +78,8 @@ MoonWave/
 ├─ action_seed.json        # 动作种子数据(启动时导入数据库)
 ├─ rehab_protocols.json    # 康复方案数据(症状 → 三阶段方案 + 单独动作)
 ├─ test_alps_lite.py       # ALPS / DTW 算法自测
+├─ benchmarks/             # 可复现的热路径微基准（bench_hotpath.py）
+├─ tests/                  # pytest 接口测试 + Node 前端运行时测试
 ├─ talma_lite_README.md    # 时序模块说明
 ├─ requirements.txt
 ├─ mediapipe/              # 前端姿态资产(见 docs/MEDIAPIPE_ASSETS.md)
@@ -116,6 +120,10 @@ pip install -r requirements.txt
 | `MEDIAPIPE_DISABLE_GPU` | 无 GPU / headless 环境设为 `1` | 未设 |
 | `NO_BROWSER` | 设为 `1` 时不自动打开浏览器 | 未设 |
 | `CORS_ALLOW_ORIGINS` | 允许的跨域来源，逗号分隔。**默认 `*`（仅便于本地开发）**，生产请收紧为实际域名 | `*` |
+| `TOKEN_CACHE_SECONDS` | token 查询短缓存秒数；0 关闭（登出/改用户名会立即清缓存） | `30` |
+| `ALPS_SESSION_TTL_SECONDS` | 会话实时窗口的过期秒数 | `300` |
+| `ALPS_MAX_SESSIONS` | 同时保留的会话窗口上限（LRU 淘汰） | `32` |
+| `PASSWORD_HASH_ITERATIONS` | PBKDF2-HMAC-SHA256 迭代次数（旧哈希登录后自动升级） | `600000` |
 
 示例（Linux / macOS）：
 
@@ -130,7 +138,7 @@ export NO_BROWSER=1
 > ⚠️ 生产环境请务必设置 `CORS_ALLOW_ORIGINS` 为你的实际域名，不要保留 `*`。
 
 ### 4. 前端姿态资产（自托管）
-浏览器端姿态估计需要 MediaPipe 资产（模型 + wasm）。本仓库已将资产放在 `mediapipe/`，并需由 Web 服务器以正确 MIME 提供；详见 [docs/MEDIAPIPE_ASSETS.md](docs/MEDIAPIPE_ASSETS.md)。
+浏览器端姿态估计需要 MediaPipe 资产（模型 + wasm）。本仓库已将资产放在 `mediapipe/`；生产环境建议由 nginx 以正确 MIME 直接提供，直接用 FastAPI 启动时后端也会按白名单提供 `/mediapipe/`（仅进入实时评估页后才加载）。详见 [docs/MEDIAPIPE_ASSETS.md](docs/MEDIAPIPE_ASSETS.md)。
 
 ### 5. 启动
 
@@ -139,7 +147,7 @@ python zitaishibie.py
 # 默认访问 http://127.0.0.1:8000/
 ```
 
-> 请在项目根目录运行：`index.html` / `login.html` / `logo1.jpg` 是按当前工作目录查找的。
+> 数据文件、参考模板与静态资源现在按脚本所在目录定位，不再依赖当前工作目录。
 
 生产部署（nginx 反代 + systemd）参见 [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)。
 
@@ -152,9 +160,11 @@ python zitaishibie.py
 pip install -r requirements-dev.txt
 python -m pytest       # 接口测试：注册登录 / 姿态判定 / 动作库 / 静态白名单
 ruff check .           # 静态检查（配置见 pyproject.toml）
+node --test tests/frontend_runtime.test.mjs   # 前端关键运行时行为（有 Node 18+ 时 pytest 也会自动跑）
+python benchmarks/bench_hotpath.py --repeat 10 # 可复现的 ALPS/DTW 热路径基准
 ```
 
-`python test_alps_lite.py` 仍是 ALPS / DTW 算法的独立自测（纯标准库、零依赖），CI 里两者都会跑。
+`python test_alps_lite.py` 仍是 ALPS / DTW 算法的独立自测（纯标准库、零依赖），CI 里两者都会跑。优化记录与本机前后数据见 [docs/PERFORMANCE.md](docs/PERFORMANCE.md)。
 
 ## 使用说明
 

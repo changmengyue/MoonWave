@@ -78,6 +78,11 @@ location /mediapipe/ {
 }
 ```
 
+前端只在进入「实时评估」页时才加载这些资产（首页/方案/动作库不下载，约 15 MB）。
+如果本地直接用 `python zitaishibie.py` 或 `uvicorn zitaishibie:app` 启动，不需要再配 nginx：
+后端也提供按文件名白名单的 `/mediapipe/{file}` 路由，并返回正确 MIME 与 `Cache-Control`。
+生产环境仍推荐上面的 nginx 直出方式，减少 Python 进程转发大文件的开销。
+
 ## 从哪里获取
 
 这些资产来自 Google 的 MediaPipe Tasks-Vision：

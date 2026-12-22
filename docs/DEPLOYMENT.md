@@ -12,6 +12,7 @@
 
 - 后端监听 `127.0.0.1:8000`，**不直接对公网暴露**。
 - nginx 负责 TLS、反向代理，以及 `/mediapipe/` 静态资产（MIME 要求见 [MEDIAPIPE_ASSETS.md](MEDIAPIPE_ASSETS.md)）。
+- 直接用 `uvicorn` / `python zitaishibie.py` 启动时，后端也会按白名单提供 `/mediapipe/`（正确 MIME，一天缓存）并对 HTML/JSON 做 gzip；生产仍推荐 nginx 直接托管这些大文件。
 
 ## 1. 目录与依赖
 
@@ -40,6 +41,10 @@ python3 -m venv venv
 | `CORS_ALLOW_ORIGINS` | 允许的跨域来源（逗号分隔）。默认 `*`，**生产环境请收紧为实际域名**，如 `https://your-domain.example` |
 
 > ⚠️ 默认 `CORS_ALLOW_ORIGINS=*` 只适合本地开发；生产环境请务必收紧，避免任意站点携带凭据访问你的接口。
+
+> 可选调优：`TOKEN_CACHE_SECONDS`（token 查询缓存秒数，默认 30，0 关闭）、`ALPS_SESSION_TTL_SECONDS`（会话窗口过期，默认 300）、`ALPS_MAX_SESSIONS`（默认 32）、`PASSWORD_HASH_ITERATIONS`（PBKDF2 次数，默认 600000）。完整说明见 [README](../README.md#3-配置环境变量)。
+
+> `cv2` / `mediapipe` 已改为延迟加载：只走浏览器 A′ 主路径时启动不初始化它们；首次有人使用图片评估或服务端逐帧回退时才加载，首次这类请求会多等一会儿。生产建议仍安装 `requirements.txt` 的全部依赖以保留回退能力。
 
 ## 3. systemd 服务
 

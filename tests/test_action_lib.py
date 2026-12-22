@@ -6,6 +6,8 @@
 
 import json
 
+import zitaishibie as zt
+
 ACTION_ROW = (
     "id-001", "深蹲", "knee", "early", "股四头肌", "膝盖不超过脚尖", "膝关节置换术后",
     json.dumps({"joint_angles": {"knee_flexion": [60, 100]}}, ensure_ascii=False),
@@ -86,6 +88,18 @@ def test_add_action_success(client, db):
     assert body["code"] == 200
     assert body["data"]["action_id"]
     assert any("INSERT INTO rehab_action_lib" in sql for sql in db.executed)
+
+
+def test_add_action_invalidates_cached_standards(client, db):
+    """新增后下一次评估要能读到新动作；不能沿用启动时构建的旧目标表。"""
+    zt._ACTION_STD["旧动作"] = {"knee_flexion": 90.0}
+    zt._ACTION_STD_BUILT = True
+    db.push(("alice", None))
+    db.push()
+    r = client.post("/api/action_lib/add", json=VALID_PAYLOAD,
+                    headers={"Authorization": "Bearer test-token"})
+    assert r.json()["code"] == 200
+    assert zt._ACTION_STD_BUILT is False
 
 
 def test_delete_action_not_found(client, db):

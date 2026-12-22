@@ -10,27 +10,41 @@ from fastapi import FastAPI, File, UploadFile, Form, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
+from starlette.middleware.gzip import GZipMiddleware
 from pydantic import BaseModel
 from typing import Dict
-import cv2
-import mediapipe as mp
 import numpy as np
 import pymysql
 from datetime import datetime, timedelta
+from collections import OrderedDict
+from contextlib import asynccontextmanager
 import uuid
 import hashlib
+import hmac
 import json
 import math
 import os
 import re
+import time
 import alps_lite
-from threading import Lock
+from threading import Lock, RLock
 import uvicorn
 import threading
 import webbrowser
 
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+@asynccontextmanager
+async def _lifespan(_app):
+    # 启动时只做数据库与方案校验；cv2 / mediapipe 改为首次用到时再加载。
+    init_db()
+    _validate_protocol_refs()
+    yield
+
+
 # ========== FastAPI 应用初始化 ==========
-app = FastAPI(title="运动康复智能指导系统后端")
+app = FastAPI(title="运动康复智能指导系统后端", lifespan=_lifespan)
 
 # 认证走 Authorization 头而非 Cookie, 不需要 credentials
 # CORS 来源: 默认 "*" 便于本地开发。生产环境请用环境变量收紧为实际域名, 例如:
@@ -44,6 +58,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+# 压缩 JSON 与 HTML；/mediapipe 的 wasm/模型等二进制响应显式带
+# Content-Encoding: identity，不会被无用压缩。
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
 
 from talma_lite_api import router as talma_router
 app.include_router(talma_router)
@@ -87,26 +104,89 @@ class SequenceScoreRequest(BaseModel):
     use_rolling: bool = True
     penalty: float = 0.2
     top_percent: float = 0.3
+    session_id: str = None
 
-# ========== MediaPipe 初始化 ==========
-# TALMA: headless 服务器强制 CPU, 避免无 GPU 环境 GL/EGL 崩溃
-os.environ.setdefault('MEDIAPIPE_DISABLE_GPU', '1')
-mp_pose = mp.solutions.pose
-pose = mp_pose.Pose(
-    static_image_mode=False,
-    model_complexity=0,          # TALMA性能: 0=最快档(已内置lite模型), 2核CPU显著降负载
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5
-)
-pose_lock = Lock()   # TALMA: MediaPipe 单例并发保护(图片/逐帧接口共享)
+# ========== OpenCV / MediaPipe: 延迟加载 ==========
+# 主路径 A′ 由浏览器做姿态估计，服务器根本不需要 cv2/mediapipe。把这两个
+# 重依赖（以及 mediapipe Pose 模型）推迟到真正走到图片/回退接口时再加载，
+# 可以缩短启动时间、在只走主路径时不占这部分内存。
+_cv2_module = None
+_pose_engine = None
+_cv2_lock = Lock()
+_pose_init_lock = Lock()
+pose_lock = Lock()   # MediaPipe 单例并发保护(图片/逐帧接口共享)
+
+
+def _get_cv2():
+    global _cv2_module
+    if _cv2_module is None:
+        with _cv2_lock:
+            if _cv2_module is None:
+                import cv2
+                _cv2_module = cv2
+    return _cv2_module
+
+
+def _get_pose_engine():
+    global _pose_engine
+    if _pose_engine is None:
+        with _pose_init_lock:
+            if _pose_engine is None:
+                # TALMA: headless 服务器强制 CPU, 避免无 GPU 环境 GL/EGL 崩溃
+                os.environ.setdefault('MEDIAPIPE_DISABLE_GPU', '1')
+                import mediapipe as mp
+                _pose_engine = mp.solutions.pose.Pose(
+                    static_image_mode=False,
+                    model_complexity=0,          # 0=最快档(已内置lite模型)
+                    min_detection_confidence=0.5,
+                    min_tracking_confidence=0.5
+                )
+    return _pose_engine
 
 # ========== 全局变量 ==========
 # ========== TALMA-on-ALPS 轻量版: 实时 ALPS 特征缓存 ==========
-latest_alps_seq = []            # 最近 N 帧的 ALPS 特征(滚动)
-latest_alps_feature = None      # 最新一帧的 ALPS 特征(机位鲁棒描述子)
+latest_alps_seq = []            # 无 session_id 的旧客户端（兼容路径）
+latest_alps_feature = None      # 无 session_id 的旧客户端（兼容路径）
 alps_seq_lock = Lock()
 ALPS_SEQ_LEN = 120              # 滚动窗口帧数(约 4 秒 @30fps)
 DTW_SEQ_CAP = 40                # DTW 对齐前降采样上限帧数(40x40 代替 120x120, 约10倍提速)
+MAX_SEQUENCE_FRAMES = 600       # 单次请求的原始序列上限，防止超大 JSON 拖垮服务
+ALPS_SESSION_TTL = float(os.getenv("ALPS_SESSION_TTL_SECONDS", "300"))
+ALPS_MAX_SESSIONS = max(1, int(os.getenv("ALPS_MAX_SESSIONS", "32")))
+_ALPS_SESSION_MAX_ID_LEN = 64
+_alps_sessions = OrderedDict()  # session_id -> {"seq", "feature", "last_seen"}
+
+
+def _clean_session_id(value):
+    """前端每次启动摄像头生成的会话 id；无效/过长时退回旧的无会话路径。"""
+    if isinstance(value, str):
+        value = value.strip()
+        if 0 < len(value) <= _ALPS_SESSION_MAX_ID_LEN:
+            return value
+    return None
+
+
+def _purge_alps_sessions_locked(now):
+    if ALPS_SESSION_TTL <= 0:
+        return
+    expired = [sid for sid, state in _alps_sessions.items()
+               if now - state["last_seen"] > ALPS_SESSION_TTL]
+    for sid in expired:
+        del _alps_sessions[sid]
+
+
+def _alps_snapshot(session_id=None):
+    """取 (最新 ALPS 特征, 滚动窗口副本)。有 session_id 时只读该会话自己的窗口。"""
+    sid = _clean_session_id(session_id)
+    with alps_seq_lock:
+        if not sid:
+            return latest_alps_feature, list(latest_alps_seq)
+        state = _alps_sessions.get(sid)
+        if state is None:
+            return None, []
+        state["last_seen"] = time.monotonic()
+        _alps_sessions.move_to_end(sid)
+        return state["feature"], list(state["seq"])
 
 
 def _downsample_seq(seq, cap=DTW_SEQ_CAP):
@@ -126,9 +206,17 @@ def _trim_idle_frames(seq, min_len=5, thr=0.005):
     原样返回。"""
     if not seq or len(seq) <= min_len:
         return list(seq or [])
-    def _delta(a, b):
-        return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
-    deltas = [0.0] + [_delta(seq[i], seq[i - 1]) for i in range(1, len(seq))]
+    try:
+        arr = np.asarray(seq, dtype=np.float64)
+        diff = arr[1:] - arr[:-1]
+        deltas = np.empty(len(seq), dtype=np.float64)
+        deltas[0] = 0.0
+        deltas[1:] = np.sqrt(np.einsum("ij,ij->i", diff, diff))
+        deltas = deltas.tolist()
+    except Exception:
+        def _delta(a, b):
+            return math.sqrt(sum((x - y) ** 2 for x, y in zip(a, b)))
+        deltas = [0.0] + [_delta(seq[i], seq[i - 1]) for i in range(1, len(seq))]
     moving = [i for i, d in enumerate(deltas) if d > thr]
     if len(moving) < min_len:
         return list(seq)
@@ -150,17 +238,36 @@ def _resolve_side(action_name: str, side: str = None) -> str:
     return "right"
 
 
-def _update_alps(landmarks):
-    """把当前帧 MediaPipe landmark 的 ALPS 特征写入滚动缓存。"""
+def _update_alps(landmarks, session_id=None):
+    """把当前帧 MediaPipe landmark 的 ALPS 特征写入该会话自己的滚动缓存。"""
     global latest_alps_feature
     try:
         pts = [(float(lm.x), float(lm.y), float(lm.z)) for lm in landmarks]
         feat = alps_lite.compute_alps_feature(pts)
+        sid = _clean_session_id(session_id)
+        now = time.monotonic()
         with alps_seq_lock:
-            latest_alps_feature = feat
-            latest_alps_seq.append(feat["feature"])
-            if len(latest_alps_seq) > ALPS_SEQ_LEN:
-                del latest_alps_seq[: len(latest_alps_seq) - ALPS_SEQ_LEN]
+            if not sid:
+                # 旧客户端没有 session_id，保持原来的全局滚动行为。
+                latest_alps_feature = feat
+                latest_alps_seq.append(feat["feature"])
+                if len(latest_alps_seq) > ALPS_SEQ_LEN:
+                    del latest_alps_seq[: len(latest_alps_seq) - ALPS_SEQ_LEN]
+                return
+            state = _alps_sessions.get(sid)
+            if state is None:
+                _purge_alps_sessions_locked(now)
+                while len(_alps_sessions) >= ALPS_MAX_SESSIONS:
+                    _alps_sessions.popitem(last=False)   # 淘汰最久未用的会话
+                state = {"seq": [], "feature": None, "last_seen": now}
+                _alps_sessions[sid] = state
+            else:
+                _alps_sessions.move_to_end(sid)
+            state["feature"] = feat
+            state["seq"].append(feat["feature"])
+            if len(state["seq"]) > ALPS_SEQ_LEN:
+                del state["seq"][: len(state["seq"]) - ALPS_SEQ_LEN]
+            state["last_seen"] = now
     except Exception:
         pass
 
@@ -182,19 +289,49 @@ def get_db_connection():
 
 # ========== 认证: token 落库 + 7 天过期 ==========
 TOKEN_TTL_DAYS = 7
+PASSWORD_HASH_ITERATIONS = max(10000, int(os.getenv("PASSWORD_HASH_ITERATIONS", "600000")))
+# 实时评估约 15 帧/秒，每帧都开连接查一次 token 表是热路径上最大的无谓数据库
+# 往返。短 TTL 缓存(默认 30 秒)把查询降到约 2 次/分钟；过期时间仍逐次校验，
+# 改用户名时立即清空缓存。设 TOKEN_CACHE_SECONDS=0 可完全关闭缓存。
+TOKEN_CACHE_SECONDS = max(0.0, float(os.getenv("TOKEN_CACHE_SECONDS", "30")))
+_token_cache = {}      # token -> (cached_until_monotonic, expires_at_datetime|None, username)
+_token_cache_lock = Lock()
+
+
+def _invalidate_token_cache():
+    with _token_cache_lock:
+        _token_cache.clear()
 
 def hash_password(password: str, salt: str = None) -> str:
-    if not salt:
-        salt = uuid.uuid4().hex
-    hash_text = hashlib.sha256((salt + password).encode('utf-8')).hexdigest()
-    return f"{salt}${hash_text}"
+    """PBKDF2-HMAC-SHA256 慢哈希。旧版 sha256(salt+password) 仍可校验，登录成功后自动升级。"""
+    salt_text = salt or uuid.uuid4().hex
+    digest = hashlib.pbkdf2_hmac(
+        "sha256", password.encode("utf-8"), salt_text.encode("utf-8"), PASSWORD_HASH_ITERATIONS)
+    return f"pbkdf2_sha256${PASSWORD_HASH_ITERATIONS}${salt_text}${digest.hex()}"
 
 def verify_password(password: str, stored: str) -> bool:
     try:
+        if stored.startswith("pbkdf2_sha256$"):
+            _, iterations, salt_text, expected = stored.split("$", 3)
+            digest = hashlib.pbkdf2_hmac(
+                "sha256", password.encode("utf-8"), salt_text.encode("utf-8"), int(iterations))
+            return hmac.compare_digest(digest.hex(), expected)
         salt, stored_hash = stored.split('$', 1)
-        return hashlib.sha256((salt + password).encode('utf-8')).hexdigest() == stored_hash
+        # 仅用于校验旧账号；校验成功后 _needs_password_rehash 会立即升级为 PBKDF2。
+        # codeql[py/weak-sensitive-data-hashing]
+        legacy = hashlib.sha256((salt + password).encode('utf-8')).hexdigest()  # codeql[py/weak-sensitive-data-hashing]
+        return hmac.compare_digest(legacy, stored_hash)
     except Exception:
         return False
+
+
+def _needs_password_rehash(stored: str) -> bool:
+    if not stored.startswith("pbkdf2_sha256$"):
+        return True
+    try:
+        return int(stored.split("$", 3)[1]) < PASSWORD_HASH_ITERATIONS
+    except Exception:
+        return True
 
 def create_token(username: str) -> str:
     token = uuid.uuid4().hex
@@ -212,6 +349,16 @@ def create_token(username: str) -> str:
 def get_username_by_token(token: str):
     if not token:
         return None
+    now_mono = time.monotonic()
+    now_dt = datetime.now()
+    if TOKEN_CACHE_SECONDS > 0:
+        with _token_cache_lock:
+            entry = _token_cache.get(token)
+            if entry is not None:
+                cached_until, cached_expiry, cached_username = entry
+                if cached_until > now_mono and (cached_expiry is None or cached_expiry > now_dt):
+                    return cached_username
+                _token_cache.pop(token, None)
     try:
         conn = get_db_connection()
         c = conn.cursor()
@@ -222,15 +369,20 @@ def get_username_by_token(token: str):
             return None
         username, expires_at = row[0], row[1]
         # 旧数据无过期时间视为有效; 已过期则删除并拒绝
+        expiry_dt = None
         if expires_at:
             try:
-                if datetime.strptime(str(expires_at), "%Y-%m-%d %H:%M:%S") < datetime.now():
+                expiry_dt = datetime.strptime(str(expires_at), "%Y-%m-%d %H:%M:%S")
+                if expiry_dt < now_dt:
                     c.execute("DELETE FROM user_tokens WHERE token = %s", (token,))
                     conn.close()
                     return None
             except Exception:
-                pass
+                expiry_dt = None
         conn.close()
+        if TOKEN_CACHE_SECONDS > 0:
+            with _token_cache_lock:
+                _token_cache[token] = (time.monotonic() + TOKEN_CACHE_SECONDS, expiry_dt, username)
         return username
     except Exception as e:
         print(f"查询 token 失败：{e}")
@@ -600,11 +752,6 @@ def _validate_protocol_refs():
         print(f"校验方案引用失败: {e}")
 
 
-@app.on_event("startup")
-def startup():
-    init_db()
-    _validate_protocol_refs()
-
 # ========== 用户接口 ==========
 @app.post("/api/user/register")
 def register_user(req: UserAuthRequest):
@@ -637,10 +784,41 @@ def login_user(req: UserAuthRequest):
             return {"code": 404, "message": "用户名不存在", "data": None}
         if not verify_password(req.password, row[0]):
             return {"code": 401, "message": "密码错误", "data": None}
+        if _needs_password_rehash(row[0]):
+            # 老用户无需重置密码：本次校验通过后透明升级为新格式。
+            try:
+                new_hash = hash_password(req.password)
+                conn = get_db_connection()
+                c = conn.cursor()
+                c.execute("UPDATE users SET password_hash = %s WHERE username = %s",
+                          (new_hash, req.username))
+                conn.close()
+            except Exception as e:
+                print(f"升级密码哈希失败：{e}")
         token = create_token(req.username)
         return {"code": 200, "message": "登录成功", "data": {"token": token, "username": req.username}}
     except Exception as e:
         return {"code": 500, "message": f"登录失败：{str(e)}", "data": None}
+
+
+@app.post("/api/user/logout")
+def logout_user(request: Request):
+    """清除浏览器本地登录态之外，同时撤销数据库里的 token 和短 TTL 缓存。"""
+    token = parse_authorization(request)
+    if not token:
+        return {"code": 200, "message": "已退出", "data": None}
+    try:
+        conn = get_db_connection()
+        c = conn.cursor()
+        c.execute("DELETE FROM user_tokens WHERE token = %s", (token,))
+        conn.close()
+    except Exception as e:
+        print(f"退出失败：{e}")
+        return {"code": 500, "message": "退出失败，请稍后重试", "data": None}
+    with _token_cache_lock:
+        _token_cache.pop(token, None)
+    return {"code": 200, "message": "已退出", "data": None}
+
 
 @app.get("/api/user/info")
 def user_info(request: Request):
@@ -681,6 +859,7 @@ def update_user(req: UserUpdateRequest, request: Request):
             c.execute("UPDATE user_tokens SET username = %s WHERE username = %s", (new_name, username))
             username = new_name
             has_change = True
+            _invalidate_token_cache()
         if new_avatar is not None:
             # 限制头像 base64 大小, 防止超大值
             if len(new_avatar) > 2_000_000:
@@ -699,6 +878,8 @@ def get_landmark_coords(landmark, w, h):
     return [landmark.x * w, landmark.y * h]
 
 def analyze_pose(img):
+    cv2 = _get_cv2()
+    pose = _get_pose_engine()
     img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
     with pose_lock:
         results = pose.process(img_rgb)
@@ -795,9 +976,11 @@ def _match_error_tip(cond: str, current_angle: float) -> bool:
     return False
 
 # ========== 内部评估函数（平滑评分优化版） ==========
-def evaluate_action_internal(action_name: str, angle_data: dict, username: str = None, side: str = None):
+def evaluate_action_internal(action_name: str, angle_data: dict, username: str = None, side: str = None,
+                             session_id: str = None):
     """内部调用评估逻辑，返回字典结果（评分平滑版）。
-    username 用于按用户隔离 DTW 参考模板; side 用于无侧别动作的患侧选择。"""
+    username 用于按用户隔离 DTW 参考模板; side 用于无侧别动作的患侧选择;
+    session_id 用于取对应浏览器会话自己的实时 ALPS 窗口。"""
     try:
         res = _get_eval_standard(action_name)
         if not res:
@@ -912,7 +1095,7 @@ def evaluate_action_internal(action_name: str, angle_data: dict, username: str =
             "feedback": "动作达标，继续保持！" if overall_standard else "动作不标准，请按提示调整"
         }
         # TALMA-on-ALPS 轻量版: 自动增强(机位鲁棒 ALPS 描述子 + 时序一致性 + 统一质量分)
-        aug = _alps_augment(action_name_db, overall_standard, overall_score, username)
+        aug = _alps_augment(action_name_db, overall_standard, overall_score, username, session_id)
         result.update(aug)
         # score 直接用增强后的 quality(无参考时 quality==score, 不改变行为);
         # 原始瞬时角度分放到 score_frame 作为兜底。
@@ -933,6 +1116,7 @@ async def analyze_image_with_eval(request: Request, file: UploadFile = File(...)
         username = get_current_user(request)
 
         def _work():
+            cv2 = _get_cv2()
             img = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
             if img is None:
                 return ("decode", None)
@@ -953,13 +1137,18 @@ async def analyze_image_with_eval(request: Request, file: UploadFile = File(...)
         return {"code": 500, "message": f"分析评估失败：{str(e)}", "data": None}
 
 @app.post("/api/pose/analyze_frame")
-async def analyze_frame(request: Request, file: UploadFile = File(...), action_name: str = Form(None), side: str = Form(None)):
+async def analyze_frame(request: Request, file: UploadFile = File(...), action_name: str = Form(None),
+                        side: str = Form(None), session_id: str = Form(None),
+                        include_alps: bool = Form(True)):
     """方案1: 前端逐帧上传图片 -> 返回 角度 + landmark(供前端画骨架) + ALPS + 可选评估。"""
     try:
         contents = await file.read()
         username = get_current_user(request)
+        session_id = _clean_session_id(session_id)
 
         def _work():
+            cv2 = _get_cv2()
+            pose = _get_pose_engine()
             img = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
             if img is None:
                 return None
@@ -991,26 +1180,47 @@ async def analyze_frame(request: Request, file: UploadFile = File(...), action_n
                 "angle_left_ankle": round(calc_angle(coords(25), coords(27), coords(31)), 1),
                 "angle_right_ankle": round(calc_angle(coords(26), coords(28), coords(32)), 1),
             }
-            _update_alps(lm)   # 维持 ALPS 滚动缓存(方案1 也生效)
+            _update_alps(lm, session_id)   # 写入该会话自己的滚动缓存(方案1 也生效)
             return landmarks, angle_data
 
         work_res = await run_in_threadpool(_work)
         if not work_res:
             return {"code": 400, "message": "未检测到人体姿态", "data": None}
         landmarks, angle_data = work_res
-        alps = None
-        with alps_seq_lock:
-            alps = latest_alps_feature
+        alps, _ = _alps_snapshot(session_id)
         eval_result = None
         if action_name:
-            eval_result = evaluate_action_internal(action_name, angle_data, username, side)
-        return {"code": 200, "message": "OK",
-                "data": {"angles": angle_data, "landmarks": landmarks, "alps": alps, "eval": eval_result}}
+            eval_result = evaluate_action_internal(action_name, angle_data, username, side, session_id)
+        data = {"angles": angle_data, "landmarks": landmarks, "eval": eval_result}
+        if include_alps:
+            data["alps"] = alps
+        elif isinstance(eval_result, dict):
+            eval_result.pop("alps", None)
+        return {"code": 200, "message": "OK", "data": data}
     except Exception as e:
         return {"code": 500, "message": f"分析失败：{str(e)}", "data": None}
 
 from collections import namedtuple
 _LMK = namedtuple("_LMK", "x y z")
+
+
+def _coerce_landmark_points(lms):
+    """校验 33 个 [x,y,z] 并转成有限浮点三元组；不合法时抛 ValueError。"""
+    if not isinstance(lms, (list, tuple)) or len(lms) < 33:
+        raise ValueError("landmarks 需为 33 个 [x,y,z]")
+    pts = []
+    for p in lms[:33]:
+        if not isinstance(p, (list, tuple)) or len(p) < 3:
+            raise ValueError("landmarks 需为 33 个 [x,y,z]")
+        try:
+            x, y, z = float(p[0]), float(p[1]), float(p[2])
+        except (TypeError, ValueError):
+            raise ValueError("landmarks 需为 33 个 [x,y,z]") from None
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise ValueError("landmarks 不能包含 NaN/Infinity")
+        pts.append((x, y, z))
+    return pts
+
 
 @app.post("/api/pose/analyze_landmarks")
 def analyze_landmarks(payload: dict, request: Request):
@@ -1023,9 +1233,12 @@ def analyze_landmarks(payload: dict, request: Request):
         lms = payload.get("landmarks")
         action_name = payload.get("action_name")
         side = payload.get("side")
-        if not lms or len(lms) < 33:
-            return {"code": 400, "message": "landmarks 需为 33 个 [x,y,z]", "data": None}
-        pts = [(float(p[0]), float(p[1]), float(p[2])) for p in lms[:33]]
+        session_id = _clean_session_id(payload.get("session_id"))
+        include_alps = payload.get("include_alps", True) is not False
+        try:
+            pts = _coerce_landmark_points(lms)
+        except ValueError:
+            return {"code": 400, "message": "landmarks 需为 33 个有限数值 [x,y,z]", "data": None}
 
         def coords(idx):
             return [pts[idx][0], pts[idx][1]]   # 归一化坐标算角度与像素一致(角度对缩放不变)
@@ -1047,21 +1260,25 @@ def analyze_landmarks(payload: dict, request: Request):
             "angle_right_ankle": round(calc_angle(coords(26), coords(28), coords(32)), 1),
         }
         # _update_alps 需要带 .x/.y/.z 的对象
-        _update_alps([_LMK(x, y, z) for x, y, z in pts])
-        alps = None
-        with alps_seq_lock:
-            alps = latest_alps_feature
+        _update_alps([_LMK(x, y, z) for x, y, z in pts], session_id)
+        alps, _ = _alps_snapshot(session_id)
         username = get_current_user(request)
-        eval_result = evaluate_action_internal(action_name, angle_data, username, side) if action_name else None
-        return {"code": 200, "message": "OK",
-                "data": {"angles": angle_data, "alps": alps, "eval": eval_result}}
+        eval_result = (evaluate_action_internal(action_name, angle_data, username, side, session_id)
+                       if action_name else None)
+        data = {"angles": angle_data, "eval": eval_result}
+        if include_alps:
+            data["alps"] = alps
+        elif isinstance(eval_result, dict):
+            eval_result.pop("alps", None)
+        return {"code": 200, "message": "OK", "data": data}
     except Exception as e:
         return {"code": 400, "message": f"判定失败: {str(e)}", "data": None}
 
 # ====================== TALMA-on-ALPS 轻量版: 时序得分接口 ======================
 # 参考模板按用户隔离: 键为 "用户名::动作名", 避免第一个达标用户成为所有人的标准
 _REF_STORE = {}            # ref_key -> 特征序列(参考模板)
-_REF_FILE = "talma_refs.json"
+_REF_FILE = os.path.join(BASE_DIR, "talma_refs.json")
+_REF_LOCK = RLock()
 
 
 def _ref_key(username, action_name):
@@ -1080,32 +1297,54 @@ def _load_ref(username, name):
     """按 (用户, 动作名) 加载已保存的参考特征序列; 没有则 None。"""
     if not name:
         return None
-    return _REF_STORE.get(_ref_key(username, name))
+    with _REF_LOCK:
+        return _REF_STORE.get(_ref_key(username, name))
+
+
+def _save_refs_locked():
+    """写临时文件后原子替换，避免并发请求或中途崩溃把模板文件写坏。"""
+    tmp_path = f"{_REF_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(_REF_STORE, f, ensure_ascii=False)
+        os.replace(tmp_path, _REF_FILE)
+    except Exception as e:
+        print(f"保存参考模板失败: {e}")
+        try:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+        except OSError:
+            pass  # 清理临时文件失败不影响已写入/未写入的结果
 
 
 def _save_refs():
     """持久化参考模板到 JSON 文件。"""
-    try:
-        with open(_REF_FILE, "w", encoding="utf-8") as f:
-            json.dump(_REF_STORE, f)
-    except Exception as e:
-        print(f"保存参考模板失败: {e}")
+    with _REF_LOCK:
+        _save_refs_locked()
+
+
+def _set_ref(key, seq):
+    with _REF_LOCK:
+        _REF_STORE[key] = seq
+        _save_refs_locked()
 
 
 def _load_refs():
     """启动时从 JSON 文件加载参考模板。"""
     global _REF_STORE
-    try:
-        if os.path.exists(_REF_FILE):
-            with open(_REF_FILE, "r", encoding="utf-8") as f:
-                _REF_STORE = json.load(f)
-    except Exception:
-        pass
+    with _REF_LOCK:
+        try:
+            if os.path.exists(_REF_FILE):
+                with open(_REF_FILE, "r", encoding="utf-8") as f:
+                    _REF_STORE = json.load(f)
+        except Exception:
+            pass  # 参考模板文件缺失或损坏时按“无模板”启动
 
 
 # 方案2: 从 rehab_action_lib 的 standard_pose 为每个动作推导"标准目标", 让判定从第一次就有基准
 _ACTION_STD = {}
 _ACTION_STD_BUILT = False
+_action_std_lock = RLock()
 
 
 def _build_action_standards():
@@ -1113,27 +1352,39 @@ def _build_action_standards():
     global _ACTION_STD, _ACTION_STD_BUILT
     if _ACTION_STD_BUILT:
         return
-    try:
-        conn = get_db_connection()
-        c = conn.cursor()
-        c.execute("SELECT name, standard_pose FROM rehab_action_lib")
-        rows = c.fetchall()
-        conn.close()
-        for name, sp_json in rows:
-            try:
-                sp = json.loads(sp_json)
-                ja = sp.get("joint_angles", {})
-                targets = {}
-                for j, rng in ja.items():
-                    if isinstance(rng, (list, tuple)) and len(rng) >= 2:
-                        targets[j] = round((float(rng[0]) + float(rng[1])) / 2.0, 1)
-                if targets:
-                    _ACTION_STD[name] = targets
-            except Exception:
-                continue
-    except Exception as e:
-        print(f"构建动作标准目标失败: {e}")
-    _ACTION_STD_BUILT = True
+    with _action_std_lock:
+        if _ACTION_STD_BUILT:
+            return
+        new_std = {}
+        try:
+            conn = get_db_connection()
+            c = conn.cursor()
+            c.execute("SELECT name, standard_pose FROM rehab_action_lib")
+            rows = c.fetchall()
+            conn.close()
+            for name, sp_json in rows:
+                try:
+                    sp = json.loads(sp_json)
+                    ja = sp.get("joint_angles", {})
+                    targets = {}
+                    for j, rng in ja.items():
+                        if isinstance(rng, (list, tuple)) and len(rng) >= 2:
+                            targets[j] = round((float(rng[0]) + float(rng[1])) / 2.0, 1)
+                    if targets:
+                        new_std[name] = targets
+                except Exception:
+                    continue
+            _ACTION_STD = new_std
+        except Exception as e:
+            print(f"构建动作标准目标失败: {e}")
+        _ACTION_STD_BUILT = True
+
+
+def _invalidate_action_standards():
+    """动作库增删改后让标准目标在下一次评估时重建，避免沿用旧区间。"""
+    global _ACTION_STD_BUILT
+    with _action_std_lock:
+        _ACTION_STD_BUILT = False
 
 
 def _angle_fit(angle, target, soft=12.0):
@@ -1152,13 +1403,13 @@ _PROTOCOLS = {}
 def _load_protocols():
     global _PROTOCOLS
     try:
-        with open("rehab_protocols.json", "r", encoding="utf-8") as f:
+        with open(os.path.join(BASE_DIR, "rehab_protocols.json"), "r", encoding="utf-8") as f:
             _PROTOCOLS = json.load(f)
     except Exception as e:
         print(f"加载康复方案失败: {e}")
 
 
-def _alps_augment(action_name, is_standard, base_score, username=None):
+def _alps_augment(action_name, is_standard, base_score, username=None, session_id=None):
     """
     评估结果自动增强(在 evaluate_action_internal 内被调用):
       - alps               : 当前帧机位/缩放鲁棒的 ALPS 姿态描述子(自动附加)
@@ -1166,7 +1417,7 @@ def _alps_augment(action_name, is_standard, base_score, username=None):
       - quality            : 统一质量分(0~100), 有时序参考时=0.7*角度分+0.3*时序*100, 否则=角度分
       - auto_ref_saved     : 本次是否自动采集了该动作的参考模板
       - temporal_note      : 说明文字
-    序列先降采样到 DTW_SEQ_CAP 帧再对齐, 控制纯 Python DTW 的计算量。
+    序列先降采样到 DTW_SEQ_CAP 帧再对齐; 只读取当前会话自己的滚动窗口。
     """
     out = {
         "alps": None,
@@ -1179,11 +1430,12 @@ def _alps_augment(action_name, is_standard, base_score, username=None):
     }
     try:
         # 方案2: 从动作库为标准推导/预置每个动作的标准目标(判定从第一次就有基准)
-        _build_action_standards()
+        if not _ACTION_STD_BUILT:
+            _build_action_standards()
         out["standard"] = _ACTION_STD.get(action_name)
-        with alps_seq_lock:
-            feat = latest_alps_feature
-            seq = _downsample_seq(_trim_idle_frames(list(latest_alps_seq)))
+        # 锁内只做 O(1) 的窗口快照，耗时的裁剪/降采样放到锁外，避免阻塞收帧。
+        feat, raw_seq = _alps_snapshot(session_id)
+        seq = _downsample_seq(_trim_idle_frames(raw_seq))
         if feat is not None:
             out["alps"] = feat
         if username:
@@ -1195,8 +1447,7 @@ def _alps_augment(action_name, is_standard, base_score, username=None):
                 out["quality"] = round(0.7 * float(base_score) + 0.3 * sim * 100.0, 1)
             # 首次达标且无模板: 自动采集当前滚动窗口为该用户该动作的参考(一次性引导)
             if is_standard and seq and not ref:
-                _REF_STORE[_ref_key(username, action_name)] = seq
-                _save_refs()
+                _set_ref(_ref_key(username, action_name), seq)
                 out["auto_ref_saved"] = True
                 out["temporal_note"] = "已自动采集本次达标动作为您的个人参考模板, 后续评估将自动做时序对比。"
     except Exception:
@@ -1209,12 +1460,12 @@ _load_protocols()
 
 
 @app.get("/api/pose/alps")
-def get_current_alps():
+def get_current_alps(session_id: str = None):
     """返回当前帧的 ALPS 姿态特征(机位鲁棒描述子)。"""
-    with alps_seq_lock:
-        if latest_alps_feature is None:
-            return {"code": 404, "message": "暂无姿态数据，请确保摄像头工作", "data": None}
-        return {"code": 200, "message": "获取成功", "data": latest_alps_feature}
+    feat, _ = _alps_snapshot(session_id)
+    if feat is None:
+        return {"code": 404, "message": "暂无姿态数据，请确保摄像头工作", "data": None}
+    return {"code": 200, "message": "获取成功", "data": feat}
 
 
 @app.get("/api/rehab/protocols")
@@ -1228,6 +1479,10 @@ def sequence_score(req: SequenceScoreRequest, request: Request):
     """TALMA 轻量版: DTW 对齐 参考序列与患者序列(或实时窗口), 返回匹配+时序相似度。"""
     try:
         username = get_current_user(request)
+        if req.reference and len(req.reference) > MAX_SEQUENCE_FRAMES:
+            return {"code": 400, "message": f"reference 最多 {MAX_SEQUENCE_FRAMES} 帧", "data": None}
+        if req.patient and len(req.patient) > MAX_SEQUENCE_FRAMES:
+            return {"code": 400, "message": f"patient 最多 {MAX_SEQUENCE_FRAMES} 帧", "data": None}
         ref_seq = None
         if req.reference:
             ref_seq = alps_lite.sequence_features([_lm33(f) for f in req.reference])
@@ -1239,31 +1494,33 @@ def sequence_score(req: SequenceScoreRequest, request: Request):
             return {"code": 400, "message": "缺少参考序列(reference 或 reference_action)", "data": None}
 
         if req.use_rolling and not req.patient:
-            with alps_seq_lock:
-                pat_seq = _downsample_seq(_trim_idle_frames(list(latest_alps_seq)))
+            _, raw_seq = _alps_snapshot(req.session_id)
+            pat_seq = _downsample_seq(_trim_idle_frames(raw_seq))
         else:
-            pat_seq = alps_lite.sequence_features([_lm33(f) for f in (req.patient or [])])
+            # 显式传入的 patient 也要走同样的降采样上限，否则 120 帧会做 O(120×m) 的 DTW。
+            pat_seq = _downsample_seq(
+                alps_lite.sequence_features([_lm33(f) for f in (req.patient or [])]))
         if not pat_seq:
             return {"code": 400, "message": "缺少患者序列(patient 或实时数据)", "data": None}
 
-        res = alps_lite.evaluate_segment(_downsample_seq(ref_seq), pat_seq, penalty=req.penalty, top_percent=req.top_percent)
+        res = alps_lite.evaluate_segment(_downsample_seq(ref_seq), _downsample_seq(pat_seq),
+                                         penalty=req.penalty, top_percent=req.top_percent)
         return {"code": 200, "message": "OK", "data": res}
     except Exception as e:
         return {"code": 500, "message": f"时序打分失败: {e}", "data": None}
 
 
 @app.post("/api/rehab/capture_ref")
-def capture_ref(request: Request, action_name: str):
+def capture_ref(request: Request, action_name: str, session_id: str = None):
     """把当前实时滚动窗口保存为当前用户某动作的参考模板, 供 sequence_score 复用。"""
     username = get_current_user(request)
     if not username:
         return {"code": 401, "message": "请先登录后采集参考模板", "data": None}
-    with alps_seq_lock:
-        seq = _downsample_seq(_trim_idle_frames(list(latest_alps_seq)))
+    _, raw_seq = _alps_snapshot(session_id)
+    seq = _downsample_seq(_trim_idle_frames(raw_seq))
     if not seq:
         return {"code": 400, "message": "当前没有采集到姿态序列", "data": None}
-    _REF_STORE[_ref_key(username, action_name)] = seq
-    _save_refs()
+    _set_ref(_ref_key(username, action_name), seq)
     return {"code": 200, "message": f"已保存动作 [{action_name}] 的个人参考序列", "data": {"len": len(seq)}}
 
 
@@ -1396,6 +1653,7 @@ def add_action(req: ActionLibRequest, request: Request):
               req.error_pose, req.recommendation, req.difficulty, create_time, req.reference_source))
         conn.close()
         _invalidate_eval_std(req.name)
+        _invalidate_action_standards()
         return {"code": 200, "message": "新增动作成功", "data": {"action_id": action_id}}
     except pymysql.IntegrityError:
         return {"code": 400, "message": "同名动作已存在", "data": None}
@@ -1436,6 +1694,7 @@ def update_action(action_id: str, req: ActionLibRequest, request: Request):
         conn.close()
         _invalidate_eval_std(old_name)
         _invalidate_eval_std(req.name)
+        _invalidate_action_standards()
         return {"code": 200, "message": "修改动作成功", "data": {"action_id": action_id}}
     except Exception as e:
         return {"code": 500, "message": f"修改失败：{str(e)}", "data": None}
@@ -1456,6 +1715,7 @@ def delete_action(action_id: str, request: Request):
         c.execute("DELETE FROM rehab_action_lib WHERE id = %s", (action_id,))
         conn.close()
         _invalidate_eval_std(row[0])
+        _invalidate_action_standards()
         return {"code": 200, "message": f"已删除动作 {row[0]}", "data": {"action_id": action_id}}
     except Exception as e:
         return {"code": 500, "message": f"删除失败：{str(e)}", "data": None}
@@ -1471,12 +1731,28 @@ def evaluate_action(req: EvaluateRequest, request: Request):
 
 # ========== 静态文件白名单(不再把整个项目目录暴露为站点) ==========
 _ALLOWED_STATIC = {"index.html", "login.html", "logo1.jpg"}
+# 本地直接 `python zitaishibie.py` 时也把前端姿态资产按白名单发给浏览器；
+# 字典 key 精确匹配请求文件名，真正参与拼路径的是这里写死的常量文件名，
+# 用户输入不会进入文件系统路径。生产环境仍可由 nginx 直接托管。
+_ALLOWED_MEDIAPIPE = {
+    "vision_bundle.mjs": ("vision_bundle.mjs", "application/javascript"),
+    "vision_wasm_internal.js": ("vision_wasm_internal.js", "application/javascript"),
+    "vision_wasm_internal.wasm": ("vision_wasm_internal.wasm", "application/wasm"),
+    "vision_wasm_nosimd_internal.js": ("vision_wasm_nosimd_internal.js", "application/javascript"),
+    "vision_wasm_nosimd_internal.wasm": ("vision_wasm_nosimd_internal.wasm", "application/wasm"),
+    "pose_landmarker_lite.task": ("pose_landmarker_lite.task", "application/octet-stream"),
+}
 
 def _serve_static(name: str):
-    if name not in _ALLOWED_STATIC or not os.path.exists(name):
+    path = os.path.join(BASE_DIR, name)
+    if name not in _ALLOWED_STATIC or not os.path.exists(path):
         return JSONResponse(status_code=404,
                             content={"code": 404, "message": "Not Found", "data": None})
-    return FileResponse(name)
+    if name == "login.html" or name == "index.html":
+        return FileResponse(path, headers={"Cache-Control": "no-cache"})
+    # jpg 已压缩，别再过 gzip；显式 identity 让 GZipMiddleware 跳过。
+    return FileResponse(path, headers={"Cache-Control": "public, max-age=86400",
+                                       "Content-Encoding": "identity"})
 
 @app.get("/")
 def serve_index():
@@ -1493,6 +1769,23 @@ def serve_login_html():
 @app.get("/logo1.jpg")
 def serve_logo():
     return _serve_static("logo1.jpg")
+
+
+@app.get("/mediapipe/{filename}")
+def serve_mediapipe(filename: str):
+    allowed = _ALLOWED_MEDIAPIPE.get(filename)
+    if allowed is None:
+        return JSONResponse(status_code=404,
+                            content={"code": 404, "message": "Not Found", "data": None})
+    stored_name, media_type = allowed
+    path = os.path.join(BASE_DIR, "mediapipe", stored_name)
+    if not os.path.isfile(path):
+        return JSONResponse(status_code=404,
+                            content={"code": 404, "message": "Not Found", "data": None})
+    # wasm/模型是二进制大文件：identity 告诉 GZipMiddleware 不要每次压缩，长缓存可减少重拉。
+    return FileResponse(path, media_type=media_type,
+                        headers={"Cache-Control": "public, max-age=86400",
+                                 "Content-Encoding": "identity"})
 
 # ====================== 一键启动 + 自动打开前端 ======================
 if __name__ == "__main__":

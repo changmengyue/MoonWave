@@ -1,8 +1,8 @@
 # TALMA-on-ALPS 轻量版（接入本系统）
 
 把论文 **ALPS / 相机无关 / TALMA(自适应软约束DTW)** 的**思路**移植成本系统可用的小工具，
-**纯 Python 标准库、零额外依赖**、不引入 numpy/matplotlib/scikit-learn，也不下载视频/3D 模型。
-非常适合当前 2C4G 云服务器。
+**纯 Python 标准库即可运行**；装有 numpy 时自动用矩阵乘法加速（不装则走等价的纯
+Python 回退），不引入 matplotlib/scikit-learn，也不下载视频/3D 模型。
 
 ## 新增文件
 
@@ -55,4 +55,4 @@ python talma_lite_api.py     # 只含这些接口的 uvicorn，端口 8001
   或对「患者动作序列 vs 标准动作序列」做 DTW 对齐打分/计次 —— 都由原来的**逐帧阈值**
   升级到**整段动作**的时序对比。
 - 体积：源码约 **90KB**（`alps_lite.py` 单文件），**零新依赖**，打包体积基本不变。
-- 2C4G 服务器：纯 Python，CPU/内存开销极小，可放心部署。
+- 2C4G 服务器：纯 Python 可运行，有 numpy 时 40×40 DTW 约从 45 ms 降到 1.3 ms（见 `docs/PERFORMANCE.md`）。

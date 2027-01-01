@@ -91,7 +91,7 @@
   `session_id`；后端按会话保存窗口，默认 TTL 300 s、最多 32 个（LRU 淘汰）。
   不传 `session_id` 的旧客户端仍走原全局窗口，保持兼容。
 - 动作库增删改后同步失效 `_ACTION_STD`，不再用启动时的旧目标表。
-- 参考模板 JSON 原子写入 + 可重入锁；`talma_refs.json` 加入 `.gitignore`。
+- 参考模板 JSON 原子写入 + 可重入锁、按用户/动作/侧别隔离；`talma_refs.json` 加入 `.gitignore`。
 - 密码从单轮 `sha256(salt+password)` 升级为 PBKDF2-HMAC-SHA256（默认 600,000 次，
   `hmac.compare_digest` 比较）；旧哈希在登录成功后透明升级。新增 `POST /api/user/logout`
   真正删除 token 并使缓存立即失效（前端退出时调用）。

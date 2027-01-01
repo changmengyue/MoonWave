@@ -105,6 +105,7 @@ class SequenceScoreRequest(BaseModel):
     penalty: float = 0.2
     top_percent: float = 0.3
     session_id: str = None
+    side: str = None                # 无左右之分的动作所选的患侧(left/right)
 
 # ========== OpenCV / MediaPipe: 延迟加载 ==========
 # 主路径 A′ 由浏览器做姿态估计，服务器根本不需要 cv2/mediapipe。把这两个
@@ -150,6 +151,7 @@ latest_alps_feature = None      # 无 session_id 的旧客户端（兼容路径�
 alps_seq_lock = Lock()
 ALPS_SEQ_LEN = 120              # 滚动窗口帧数(约 4 秒 @30fps)
 DTW_SEQ_CAP = 40                # DTW 对齐前降采样上限帧数(40x40 代替 120x120, 约10倍提速)
+MIN_TEMPLATE_FRAMES = 5         # 参考模板至少要有这么多帧，单张图片/偶发一帧不配当模板
 MAX_SEQUENCE_FRAMES = 600       # 单次请求的原始序列上限，防止超大 JSON 拖垮服务
 ALPS_SESSION_TTL = float(os.getenv("ALPS_SESSION_TTL_SECONDS", "300"))
 ALPS_MAX_SESSIONS = max(1, int(os.getenv("ALPS_MAX_SESSIONS", "32")))
@@ -226,16 +228,47 @@ def _trim_idle_frames(seq, min_len=5, thr=0.005):
     return trimmed if len(trimmed) >= min_len else list(seq)
 
 
-def _resolve_side(action_name: str, side: str = None) -> str:
-    """侧别解析: 动作名含"左/右"时以名称为准; 其余动作(臀桥/手臂上举等
-    无侧别动作)采用前端选择的患侧, 未选择时保持历史行为(右侧)。"""
+VALID_SIDES = ("left", "right")
+SIDE_VALIDATION_MESSAGE = "side 只能为 left 或 right"
+
+
+def _normalize_side(side):
+    """空值表示“自动”；其余只接受 left/right，非法值直接拒绝而不是默认右侧。"""
+    if side is None or side == "":
+        return None
+    if not isinstance(side, str) or side not in VALID_SIDES:
+        raise ValueError(SIDE_VALIDATION_MESSAGE)
+    return side
+
+
+def _resolve_side_with_source(action_name: str, side: str = None):
+    """返回 (最终侧别, 依据)：动作名 > 用户选择 > 历史默认右侧。"""
+    side = _normalize_side(side)
     if "左" in action_name:
-        return "left"
+        return "left", "action_name"
     if "右" in action_name:
-        return "right"
-    if side in ("left", "right"):
-        return side
-    return "right"
+        return "right", "action_name"
+    if side is not None:
+        return side, "user"
+    return "right", "default"
+
+
+def _resolve_side(action_name: str, side: str = None) -> str:
+    return _resolve_side_with_source(action_name, side)[0]
+
+
+def _joint_ranges_for_side(standard_pose, side):
+    """统一区间为底；side_joint_angles[side] 覆盖对应关节，返回依据用于回显。"""
+    generic = standard_pose.get("joint_angles") or {}
+    if not isinstance(generic, dict):
+        return []
+    overrides = standard_pose.get("side_joint_angles") or {}
+    selected = overrides.get(side) if isinstance(overrides, dict) else None
+    if not isinstance(selected, dict):
+        selected = {}
+    return [(joint, selected[joint] if joint in selected else standard_range,
+             side if joint in selected else "default")
+            for joint, standard_range in generic.items()]
 
 
 def _update_alps(landmarks, session_id=None):
@@ -877,7 +910,7 @@ def update_user(req: UserUpdateRequest, request: Request):
 def get_landmark_coords(landmark, w, h):
     return [landmark.x * w, landmark.y * h]
 
-def analyze_pose(img):
+def analyze_pose(img, session_id=None):
     cv2 = _get_cv2()
     pose = _get_pose_engine()
     img_rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
@@ -886,7 +919,7 @@ def analyze_pose(img):
     if not results.pose_landmarks:
         return None
     landmarks = results.pose_landmarks.landmark
-    _update_alps(landmarks)   # TALMA-on-ALPS 轻量版: 实时缓存 ALPS 特征
+    _update_alps(landmarks, session_id)   # TALMA-on-ALPS 轻量版: 写入所属会话的 ALPS 窗口
     h, w = img.shape[:2]
 
     def coords(idx):
@@ -981,6 +1014,7 @@ def evaluate_action_internal(action_name: str, angle_data: dict, username: str =
     """内部调用评估逻辑，返回字典结果（评分平滑版）。
     username 用于按用户隔离 DTW 参考模板; side 用于无侧别动作的患侧选择;
     session_id 用于取对应浏览器会话自己的实时 ALPS 窗口。"""
+    side = _normalize_side(side)
     try:
         res = _get_eval_standard(action_name)
         if not res:
@@ -993,12 +1027,12 @@ def evaluate_action_internal(action_name: str, angle_data: dict, username: str =
 
         evaluate_results = []
         overall_standard = True
-        side = _resolve_side(action_name, side)
+        side, side_source = _resolve_side_with_source(action_name, side)
         side_cn = "左" if side == "left" else "右"
 
         joint_scores = []  # 存储每个关节的得分（0~100）
 
-        for joint, std_range in standard_pose["joint_angles"].items():
+        for joint, std_range, range_source in _joint_ranges_for_side(standard_pose, side):
             # 确定角度key
             if joint == "main_joint":
                 if "臂上举" in action_name or "肩" in action_name:
@@ -1075,6 +1109,7 @@ def evaluate_action_internal(action_name: str, angle_data: dict, username: str =
                 "joint": joint,
                 "current_angle": current_angle,
                 "standard_range": f"{min_angle}-{max_angle}度",
+                "range_source": range_source,
                 "is_standard": is_standard,
                 "error_tip": error_tip
             })
@@ -1090,12 +1125,13 @@ def evaluate_action_internal(action_name: str, angle_data: dict, username: str =
             "overall_standard": overall_standard,
             "score": overall_score,
             "side_used": side_cn + "侧",
+            "side_source": side_source,
             "joint_evaluate": evaluate_results,
             "recommendation": recommendation,
             "feedback": "动作达标，继续保持！" if overall_standard else "动作不标准，请按提示调整"
         }
         # TALMA-on-ALPS 轻量版: 自动增强(机位鲁棒 ALPS 描述子 + 时序一致性 + 统一质量分)
-        aug = _alps_augment(action_name_db, overall_standard, overall_score, username, session_id)
+        aug = _alps_augment(action_name_db, overall_standard, overall_score, username, session_id, side=side)
         result.update(aug)
         # score 直接用增强后的 quality(无参考时 quality==score, 不改变行为);
         # 原始瞬时角度分放到 score_frame 作为兜底。
@@ -1109,9 +1145,15 @@ def evaluate_action_internal(action_name: str, angle_data: dict, username: str =
 # ========== API 接口 ==========
 
 @app.post("/api/pose/analyze_with_eval")
-async def analyze_image_with_eval(request: Request, file: UploadFile = File(...), action_name: str = Form(...), side: str = Form(None)):
+async def analyze_image_with_eval(request: Request, file: UploadFile = File(...), action_name: str = Form(...),
+                                  side: str = Form(None), session_id: str = Form(None)):
     """图片分析并评估（增强接口）。CV/DB 为阻塞操作, 丢线程池执行避免卡事件循环。"""
     try:
+        try:
+            side = _normalize_side(side)
+        except ValueError:
+            return {"code": 400, "message": SIDE_VALIDATION_MESSAGE, "data": None}
+        session_id = _clean_session_id(session_id)
         contents = await file.read()
         username = get_current_user(request)
 
@@ -1120,10 +1162,11 @@ async def analyze_image_with_eval(request: Request, file: UploadFile = File(...)
             img = cv2.imdecode(np.frombuffer(contents, np.uint8), cv2.IMREAD_COLOR)
             if img is None:
                 return ("decode", None)
-            angle_data = analyze_pose(img)
+            angle_data = analyze_pose(img, session_id)
             if not angle_data:
                 return ("nopose", None)
-            return ("ok", evaluate_action_internal(action_name, angle_data, username, side=side))
+            return ("ok", evaluate_action_internal(
+                action_name, angle_data, username, side=side, session_id=session_id))
 
         tag, payload = await run_in_threadpool(_work)
         if tag == "decode":
@@ -1142,6 +1185,10 @@ async def analyze_frame(request: Request, file: UploadFile = File(...), action_n
                         include_alps: bool = Form(True)):
     """方案1: 前端逐帧上传图片 -> 返回 角度 + landmark(供前端画骨架) + ALPS + 可选评估。"""
     try:
+        try:
+            side = _normalize_side(side)
+        except ValueError:
+            return {"code": 400, "message": SIDE_VALIDATION_MESSAGE, "data": None}
         contents = await file.read()
         username = get_current_user(request)
         session_id = _clean_session_id(session_id)
@@ -1236,6 +1283,10 @@ def analyze_landmarks(payload: dict, request: Request):
         session_id = _clean_session_id(payload.get("session_id"))
         include_alps = payload.get("include_alps", True) is not False
         try:
+            side = _normalize_side(side)
+        except ValueError:
+            return {"code": 400, "message": SIDE_VALIDATION_MESSAGE, "data": None}
+        try:
             pts = _coerce_landmark_points(lms)
         except ValueError:
             return {"code": 400, "message": "landmarks 需为 33 个有限数值 [x,y,z]", "data": None}
@@ -1275,14 +1326,14 @@ def analyze_landmarks(payload: dict, request: Request):
         return {"code": 400, "message": f"判定失败: {str(e)}", "data": None}
 
 # ====================== TALMA-on-ALPS 轻量版: 时序得分接口 ======================
-# 参考模板按用户隔离: 键为 "用户名::动作名", 避免第一个达标用户成为所有人的标准
+# 参考模板按 用户 + 动作 + 侧别 隔离，避免别人的模板或另一侧的动作混入 DTW。
 _REF_STORE = {}            # ref_key -> 特征序列(参考模板)
 _REF_FILE = os.path.join(BASE_DIR, "talma_refs.json")
 _REF_LOCK = RLock()
 
 
-def _ref_key(username, action_name):
-    return f"{username or '_anon'}::{action_name}"
+def _ref_key(username, action_name, side):
+    return f"{username or '_anon'}::{action_name}::{side}"
 
 
 def _lm33(frame):
@@ -1293,12 +1344,12 @@ def _lm33(frame):
     return out[:33]
 
 
-def _load_ref(username, name):
-    """按 (用户, 动作名) 加载已保存的参考特征序列; 没有则 None。"""
+def _load_ref(username, name, side):
+    """按 (用户, 动作名, 侧别) 加载参考特征序列; 旧版未分侧别的 key 不再使用。"""
     if not name:
         return None
     with _REF_LOCK:
-        return _REF_STORE.get(_ref_key(username, name))
+        return _REF_STORE.get(_ref_key(username, name, side))
 
 
 def _save_refs_locked():
@@ -1330,7 +1381,11 @@ def _set_ref(key, seq):
 
 
 def _load_refs():
-    """启动时从 JSON 文件加载参考模板。"""
+    """启动时从 JSON 文件加载参考模板。
+
+    旧版 ``user::action`` 模板没有记录侧别，无法判断左右；保留在原文件中但不再参与
+    评估，避免继续左右混用。下一次某侧达标时会自动采集新的分侧别模板。
+    """
     global _REF_STORE
     with _REF_LOCK:
         try:
@@ -1343,19 +1398,21 @@ def _load_refs():
 
 # 方案2: 从 rehab_action_lib 的 standard_pose 为每个动作推导"标准目标", 让判定从第一次就有基准
 _ACTION_STD = {}
+_ACTION_STD_BY_SIDE = {}
 _ACTION_STD_BUILT = False
 _action_std_lock = RLock()
 
 
 def _build_action_standards():
-    """读取动作库 standard_pose 的 joint_angles, 为每个动作计算标准目标角度(中值)。"""
-    global _ACTION_STD, _ACTION_STD_BUILT
+    """读取动作库 standard_pose，为每个动作/侧别计算有效标准目标角度(中值)。"""
+    global _ACTION_STD, _ACTION_STD_BY_SIDE, _ACTION_STD_BUILT
     if _ACTION_STD_BUILT:
         return
     with _action_std_lock:
         if _ACTION_STD_BUILT:
             return
         new_std = {}
+        new_std_by_side = {}
         try:
             conn = get_db_connection()
             c = conn.cursor()
@@ -1372,9 +1429,23 @@ def _build_action_standards():
                             targets[j] = round((float(rng[0]) + float(rng[1])) / 2.0, 1)
                     if targets:
                         new_std[name] = targets
+                        overrides = sp.get("side_joint_angles") or {}
+                        if not isinstance(overrides, dict):
+                            overrides = {}
+                        by_side = {}
+                        for side in VALID_SIDES:
+                            merged = dict(targets)
+                            side_ranges = overrides.get(side)
+                            if isinstance(side_ranges, dict):
+                                for j, rng in side_ranges.items():
+                                    if (j in merged and isinstance(rng, (list, tuple)) and len(rng) >= 2):
+                                        merged[j] = round((float(rng[0]) + float(rng[1])) / 2.0, 1)
+                            by_side[side] = merged
+                        new_std_by_side[name] = by_side
                 except Exception:
                     continue
             _ACTION_STD = new_std
+            _ACTION_STD_BY_SIDE = new_std_by_side
         except Exception as e:
             print(f"构建动作标准目标失败: {e}")
         _ACTION_STD_BUILT = True
@@ -1409,7 +1480,7 @@ def _load_protocols():
         print(f"加载康复方案失败: {e}")
 
 
-def _alps_augment(action_name, is_standard, base_score, username=None, session_id=None):
+def _alps_augment(action_name, is_standard, base_score, username=None, session_id=None, side=None):
     """
     评估结果自动增强(在 evaluate_action_internal 内被调用):
       - alps               : 当前帧机位/缩放鲁棒的 ALPS 姿态描述子(自动附加)
@@ -1417,7 +1488,7 @@ def _alps_augment(action_name, is_standard, base_score, username=None, session_i
       - quality            : 统一质量分(0~100), 有时序参考时=0.7*角度分+0.3*时序*100, 否则=角度分
       - auto_ref_saved     : 本次是否自动采集了该动作的参考模板
       - temporal_note      : 说明文字
-    序列先降采样到 DTW_SEQ_CAP 帧再对齐; 只读取当前会话自己的滚动窗口。
+    参考模板按 (用户, 动作, 侧别) 隔离；序列降采样后对齐，只读当前会话自己的窗口。
     """
     out = {
         "alps": None,
@@ -1425,31 +1496,37 @@ def _alps_augment(action_name, is_standard, base_score, username=None, session_i
         "auto_ref_saved": False,
         "temporal_note": None,
         "standard": None,
+        "standard_side": None,
         "standard_fit": round(float(base_score) / 100.0, 3),
         "quality": round(float(base_score), 1),
     }
     try:
+        side = _resolve_side(action_name, side)
+        out["standard_side"] = side
         # 方案2: 从动作库为标准推导/预置每个动作的标准目标(判定从第一次就有基准)
         if not _ACTION_STD_BUILT:
             _build_action_standards()
-        out["standard"] = _ACTION_STD.get(action_name)
+        side_targets = (_ACTION_STD_BY_SIDE.get(action_name) or {}).get(side)
+        out["standard"] = side_targets or _ACTION_STD.get(action_name)
         # 锁内只做 O(1) 的窗口快照，耗时的裁剪/降采样放到锁外，避免阻塞收帧。
         feat, raw_seq = _alps_snapshot(session_id)
         seq = _downsample_seq(_trim_idle_frames(raw_seq))
         if feat is not None:
             out["alps"] = feat
         if username:
-            ref = _load_ref(username, action_name)
-            if ref and len(seq) >= 5:
+            ref = _load_ref(username, action_name, side)
+            if ref and len(seq) >= MIN_TEMPLATE_FRAMES:
                 ref = _downsample_seq(ref)
                 sim = alps_lite.evaluate_segment(ref, seq, penalty=0.2, top_percent=0.3)["similarity"]
                 out["temporal_similarity"] = sim
                 out["quality"] = round(0.7 * float(base_score) + 0.3 * sim * 100.0, 1)
-            # 首次达标且无模板: 自动采集当前滚动窗口为该用户该动作的参考(一次性引导)
-            if is_standard and seq and not ref:
-                _set_ref(_ref_key(username, action_name), seq)
+            # 首次达标且该侧无模板: 自动采集当前滚动窗口为该用户该动作该侧的参考
+            if is_standard and len(seq) >= MIN_TEMPLATE_FRAMES and not ref:
+                _set_ref(_ref_key(username, action_name, side), seq)
                 out["auto_ref_saved"] = True
-                out["temporal_note"] = "已自动采集本次达标动作为您的个人参考模板, 后续评估将自动做时序对比。"
+                out["temporal_note"] = (
+                    f"已自动采集本次达标动作（{'左' if side == 'left' else '右'}侧）为您的个人参考模板, "
+                    "后续同侧评估将自动做时序对比。")
     except Exception:
         pass
     return out
@@ -1479,6 +1556,10 @@ def sequence_score(req: SequenceScoreRequest, request: Request):
     """TALMA 轻量版: DTW 对齐 参考序列与患者序列(或实时窗口), 返回匹配+时序相似度。"""
     try:
         username = get_current_user(request)
+        try:
+            side = _normalize_side(req.side)
+        except ValueError:
+            return {"code": 400, "message": SIDE_VALIDATION_MESSAGE, "data": None}
         if req.reference and len(req.reference) > MAX_SEQUENCE_FRAMES:
             return {"code": 400, "message": f"reference 最多 {MAX_SEQUENCE_FRAMES} 帧", "data": None}
         if req.patient and len(req.patient) > MAX_SEQUENCE_FRAMES:
@@ -1487,7 +1568,8 @@ def sequence_score(req: SequenceScoreRequest, request: Request):
         if req.reference:
             ref_seq = alps_lite.sequence_features([_lm33(f) for f in req.reference])
         elif req.reference_action:
-            saved = _load_ref(username, req.reference_action)
+            ref_side = _resolve_side(req.reference_action, side)
+            saved = _load_ref(username, req.reference_action, ref_side)
             if saved:
                 ref_seq = saved
         if not ref_seq:
@@ -1511,8 +1593,12 @@ def sequence_score(req: SequenceScoreRequest, request: Request):
 
 
 @app.post("/api/rehab/capture_ref")
-def capture_ref(request: Request, action_name: str, session_id: str = None):
+def capture_ref(request: Request, action_name: str, session_id: str = None, side: str = None):
     """把当前实时滚动窗口保存为当前用户某动作的参考模板, 供 sequence_score 复用。"""
+    try:
+        side = _normalize_side(side)
+    except ValueError:
+        return {"code": 400, "message": SIDE_VALIDATION_MESSAGE, "data": None}
     username = get_current_user(request)
     if not username:
         return {"code": 401, "message": "请先登录后采集参考模板", "data": None}
@@ -1520,8 +1606,11 @@ def capture_ref(request: Request, action_name: str, session_id: str = None):
     seq = _downsample_seq(_trim_idle_frames(raw_seq))
     if not seq:
         return {"code": 400, "message": "当前没有采集到姿态序列", "data": None}
-    _set_ref(_ref_key(username, action_name), seq)
-    return {"code": 200, "message": f"已保存动作 [{action_name}] 的个人参考序列", "data": {"len": len(seq)}}
+    side = _resolve_side(action_name, side)
+    side_cn = "左" if side == "left" else "右"
+    _set_ref(_ref_key(username, action_name, side), seq)
+    return {"code": 200, "message": f"已保存动作 [{action_name}] 的{side_cn}侧个人参考序列",
+            "data": {"len": len(seq), "side_used": side_cn + "侧"}}
 
 
 # ========== 康复记录: 保存(含明细) + 查询 ==========
@@ -1573,21 +1662,51 @@ _SUPPORTED_JOINTS = {
 }
 
 
+def _valid_angle_range(value):
+    if not isinstance(value, (list, tuple)) or len(value) != 2:
+        return False
+    try:
+        low, high = float(value[0]), float(value[1])
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(low) and math.isfinite(high) and low <= high
+
+
 def _validate_action_payload(payload: ActionLibRequest):
     """校验 JSON 字段与关节类型; 返回错误信息或 None。"""
     try:
-        json.loads(payload.standard_pose)
+        standard_pose = json.loads(payload.standard_pose)
         json.loads(payload.error_pose)
         json.loads(payload.recommendation)
     except Exception:
         return "标准角度、错误提示或训练建议 JSON 格式错误"
-    try:
-        joint_angles = json.loads(payload.standard_pose).get("joint_angles", {})
-    except Exception:
-        return "standard_pose 解析失败"
+    if not isinstance(standard_pose, dict):
+        return "standard_pose 需为 JSON 对象"
+    joint_angles = standard_pose.get("joint_angles", {})
+    if not isinstance(joint_angles, dict):
+        return "joint_angles 需为 JSON 对象"
     unsupported = [j for j in joint_angles.keys() if j not in _SUPPORTED_JOINTS]
     if unsupported:
         return f"不支持的关节类型：{','.join(unsupported)}"
+    for joint, angle_range in joint_angles.items():
+        if not _valid_angle_range(angle_range):
+            return f"{joint} 的标准区间需为 [最小角度, 最大角度] 数值，且最小值不大于最大值"
+    side_joint_angles = standard_pose.get("side_joint_angles")
+    if side_joint_angles is not None:
+        if not isinstance(side_joint_angles, dict):
+            return "side_joint_angles 需为 JSON 对象"
+        bad_sides = [side for side in side_joint_angles if side not in VALID_SIDES]
+        if bad_sides:
+            return "side_joint_angles 只能包含 left 和 right"
+        for side, side_ranges in side_joint_angles.items():
+            if not isinstance(side_ranges, dict):
+                return f"side_joint_angles.{side} 需为 JSON 对象"
+            unknown = [joint for joint in side_ranges if joint not in joint_angles]
+            if unknown:
+                return f"side_joint_angles.{side} 引用了 joint_angles 中不存在的关节：{','.join(unknown)}"
+            for joint, angle_range in side_ranges.items():
+                if not _valid_angle_range(angle_range):
+                    return f"side_joint_angles.{side}.{joint} 的标准区间格式或范围无效"
     return None
 
 
@@ -1723,7 +1842,11 @@ def delete_action(action_id: str, request: Request):
 
 @app.post("/api/rehab/evaluate")
 def evaluate_action(req: EvaluateRequest, request: Request):
-    eval_result = evaluate_action_internal(req.action_name, req.angle_data, get_current_user(request), req.side)
+    try:
+        side = _normalize_side(req.side)
+    except ValueError:
+        return {"code": 400, "message": SIDE_VALIDATION_MESSAGE, "data": None}
+    eval_result = evaluate_action_internal(req.action_name, req.angle_data, get_current_user(request), side)
     if not eval_result:
         return {"code": 404, "message": f"未找到{req.action_name}的康复标准", "data": None}
     return {"code": 200, "message": "动作评估成功", "data": eval_result}

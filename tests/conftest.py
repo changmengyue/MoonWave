@@ -37,6 +37,7 @@ def _reset_runtime_state():
         zt._REF_STORE.clear()
     with zt._action_std_lock:
         zt._ACTION_STD.clear()
+        zt._ACTION_STD_BY_SIDE.clear()
         zt._ACTION_STD_BUILT = False
 
 

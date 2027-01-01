@@ -306,3 +306,72 @@ test('姿态模型按需加载：执行模块脚本本身不下载资产，ensur
   assert.equal(sandbox.__mpPoseReady, true);
   assert.equal(typeof sandbox.__mpPoseLandmarker, 'object');
 });
+
+test('图片页有独立可见的侧别选择器，analyzeImage 发送图片页所选 side', async () => {
+  const start = html.indexOf('id="image-tab"');
+  const end = html.indexOf('id="more-tab"', start);
+  const imageTab = html.slice(start, end);
+  assert.match(imageTab, /id="image-side-select"/);
+  assert.match(imageTab, /<option value="left">/);
+  assert.match(imageTab, /<option value="right">/);
+
+  const rt = createRuntime();
+  rt.run("currentUser = 'alice'; currentToken = 'test-token';");
+  rt.getEl('side-select').value = 'right';              // 实时页的选择不应影响图片页
+  rt.getEl('image-side-select').value = 'left';
+  rt.getEl('image-action-select').value = '手臂上举';
+  rt.getEl('action-image').files = [new Blob(['fixture'], { type: 'image/jpeg' })];
+  rt.sandbox.__imgData = { action_name: '手臂上举', side_used: '左侧' };
+  rt.run(`
+    globalThis.__fetchCalls = [];
+    renderImageEvalResult = function(d){ globalThis.__renderedImage = d; };
+    fetchWithAuth = function(url, options){
+      globalThis.__fetchCalls.push({url, options});
+      return Promise.resolve({json: function(){ return Promise.resolve({code: 200, data: globalThis.__imgData}); }});
+    };
+  `);
+  assert.equal(rt.run('getSelectedSide()'), 'right');
+  assert.equal(rt.run("getSelectedSide('image-side-select')"), 'left');
+
+  await rt.run('analyzeImage()');
+  assert.equal(rt.run('__fetchCalls.length'), 1);
+  assert.equal(rt.run('__fetchCalls[0].url'), '/api/pose/analyze_with_eval');
+  assert.equal(rt.run('__fetchCalls[0].options.body.get("action_name")'), '手臂上举');
+  assert.equal(rt.run('__fetchCalls[0].options.body.get("side")'), 'left');
+  const firstImageSession = rt.run('__fetchCalls[0].options.body.get("session_id")');
+  assert.ok(firstImageSession && firstImageSession.length >= 16);
+  assert.equal(rt.run('__renderedImage.side_used'), '左侧');
+
+  // 自动模式不发送 side，让后端按动作名/默认右侧处理。
+  rt.getEl('image-side-select').value = '';
+  rt.run('__fetchCalls.length = 0');
+  await rt.run('analyzeImage()');
+  assert.equal(rt.run('__fetchCalls.length'), 1);
+  assert.equal(rt.run('__fetchCalls[0].options.body.has("side")'), false);
+  const secondImageSession = rt.run('__fetchCalls[0].options.body.get("session_id")');
+  assert.ok(secondImageSession && secondImageSession !== firstImageSession);   // 每张图片用一次性窗口
+});
+
+test('评估结果明确显示侧别、判定依据和区间来源', () => {
+  const rt = createRuntime();
+  const d = makeEval(88, true);
+  d.side_used = '左侧';
+  d.side_source = 'user';
+  d.joint_evaluate = [{ joint: 'shoulder_flexion', current_angle: 48.5, standard_range: '30-60度',
+    range_source: 'left', is_standard: true, error_tip: '动作标准✅' }];
+  rt.sandbox.__eval = d;
+  rt.run('renderEvaluateResult({data: __eval})');
+  const realtimeHtml = rt.getEl('evaluate-result').innerHTML;
+  assert.match(realtimeHtml, /评估侧别：左侧（手动选择）/);
+  assert.match(realtimeHtml, /30-60度 · 左侧专属区间/);
+
+  rt.sandbox.__imgEval = d;
+  rt.run('renderImageEvalResult(__imgEval)');
+  const imageHtml = rt.getEl('image-analyze-result').innerHTML;
+  assert.match(imageHtml, /评估侧别：<\/strong>左侧（手动选择）/);
+  assert.match(imageHtml, /30-60度 · 左侧专属区间/);
+
+  assert.equal(rt.run("sideSourceLabel('action_name')"), '按动作名称');
+  assert.equal(rt.run("sideSourceLabel('default')"), '未指定，默认右侧');
+  assert.equal(rt.run("rangeSourceLabel('default')"), ' · 通用区间');
+});

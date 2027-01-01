@@ -16,7 +16,7 @@ import zitaishibie as zt
 )
 def test_image_eval_side(client, db, monkeypatch, action, side, expected_side, expected_angle):
     angles = {"angle_left_shoulder": 90, "angle_right_shoulder": 50}
-    monkeypatch.setattr(zt, "analyze_pose", lambda img: angles)
+    monkeypatch.setattr(zt, "analyze_pose", lambda img, session_id=None: angles)
     db.push((action, '{"joint_angles":{"shoulder":[80,120]}}', "{}", "{}"))
     form = {"action_name": action}
     if side is not None:

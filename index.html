@@ -796,7 +796,7 @@
                     <div class="form-group">
                         <label for="side-select">评估侧别（无左右之分的动作请选择患侧）</label>
                         <select id="side-select">
-                            <option value="">自动（按动作名称）</option>
+                            <option value="">自动（按动作名称；未指定默认右侧）</option>
                             <option value="left">左侧 / 左为患侧</option>
                             <option value="right">右侧 / 右为患侧</option>
                         </select>
@@ -832,6 +832,14 @@
                     <div class="form-group">
                         <label for="image-action-select">选择对应康复动作</label>
                         <select id="image-action-select"><option value="">-- 请选择动作 --</option></select>
+                    </div>
+                    <div class="form-group">
+                        <label for="image-side-select">评估侧别（无左右之分的动作请选择患侧）</label>
+                        <select id="image-side-select">
+                            <option value="">自动（按动作名称；未指定默认右侧）</option>
+                            <option value="left">左侧 / 左为患侧</option>
+                            <option value="right">右侧 / 右为患侧</option>
+                        </select>
                     </div>
                     <button class="btn btn-success" onclick="analyzeImage()" style="width:100%;padding:14px;font-size:16px;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4-4"/></svg> 开始图片分析</button>
                     <div style="margin-top:25px;">
@@ -873,7 +881,7 @@
                 <div class="form-group"><label>禁忌人群</label><input type="text" id="new-action-contra" value="腕关节脱位史禁用"></div>
                 <div class="form-group"><label>标准来源 / 审核人（选填）</label><input type="text" id="new-action-source" placeholder="如：某康复指导手册 / 医师审核；留空视为演示阈值未经审核"></div>
                 <div class="form-group"><label>难度（1-5）</label><input type="number" id="new-action-difficulty" min="1" max="5" value="2"></div>
-                <div class="form-group"><label>标准角度（JSON）</label><textarea id="new-action-standard">{"joint_angles":{"wrist":[30,150]}}</textarea></div>
+                <div class="form-group"><label>标准角度（JSON；可用 side_joint_angles.left/right 按侧别覆盖）</label><textarea id="new-action-standard">{"joint_angles":{"wrist":[30,150]}}</textarea></div>
                 <div class="form-group"><label>错误提示（JSON）</label><textarea id="new-action-error">{"wrist_too_high":{"angle":">150","tip":"手腕旋转过度，避免拉伤"}}</textarea></div>
                 <div class="form-group"><label>训练建议（JSON）</label><textarea id="new-action-recommend">{"times_per_set":15,"sets":3,"rhythm":"2秒旋转，1秒停留","breath":"旋转呼气，复位吸气"}</textarea></div>
                 <button class="btn btn-primary" id="add-action-submit-btn" onclick="addNewAction()" style="width:100%;"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4l1.5 6.5L20 12l-6.5 1.5L12 20l-1.5-6.5L4 12l6.5-1.5Z"/></svg> 新增动作</button>
@@ -1430,9 +1438,21 @@
             }catch(e){}
         }
         // 无侧别动作的评估侧别(空 = 自动按动作名称)
-        function getSelectedSide(){
-            var s = document.getElementById('side-select');
+        function getSelectedSide(selectId){
+            var s = document.getElementById(selectId || 'side-select');
             return (s && s.value) ? s.value : null;
+        }
+        function sideSourceLabel(source){
+            if(source === 'action_name') return '按动作名称';
+            if(source === 'user') return '手动选择';
+            if(source === 'default') return '未指定，默认右侧';
+            return '';
+        }
+        function rangeSourceLabel(source){
+            if(source === 'left') return ' · 左侧专属区间';
+            if(source === 'right') return ' · 右侧专属区间';
+            if(source === 'default') return ' · 通用区间';
+            return '';
         }
 
         // 关节英文名称转中文映射表（优化直腿抬高动作显示）
@@ -1461,10 +1481,12 @@
             const d = result.data;
             const actionName = escapeHtml(d.action_name);
             const rec = d.recommendation || {};
-            let html = `<div>动作名称：${actionName}</div>${d.side_used?`<div>评估侧别：${escapeHtml(d.side_used)}</div>`:''}<div>整体达标：${d.overall_standard?'✓ 是':'✗ 否'}</div><div>评估得分：${d.score}分</div><div>时序一致度：${d.temporal_similarity!=null ? (d.temporal_similarity*100).toFixed(0)+'%' : '暂无(首次达标后自动采集)'}</div><div>瞬时角度分：${d.score_frame!=null ? d.score_frame : d.score}</div><div>评估反馈：${escapeHtml(d.feedback)}</div><div>训练建议：每组${rec.times_per_set}次，共${rec.sets}组，${escapeHtml(rec.rhythm)}</div>`;
+            const sideReason = sideSourceLabel(d.side_source);
+            const sideHtml = d.side_used ? `<div>评估侧别：${escapeHtml(d.side_used)}${sideReason?`（${escapeHtml(sideReason)}）`:''}</div>` : '';
+            let html = `<div>动作名称：${actionName}</div>${sideHtml}<div>整体达标：${d.overall_standard?'✓ 是':'✗ 否'}</div><div>评估得分：${d.score}分</div><div>时序一致度：${d.temporal_similarity!=null ? (d.temporal_similarity*100).toFixed(0)+'%' : '暂无(首次达标后自动采集)'}</div><div>瞬时角度分：${d.score_frame!=null ? d.score_frame : d.score}</div><div>评估反馈：${escapeHtml(d.feedback)}</div><div>训练建议：每组${rec.times_per_set}次，共${rec.sets}组，${escapeHtml(rec.rhythm)}</div>`;
             (d.joint_evaluate||[]).forEach(item => {
                 const jointChinese = getJointChineseName(item.joint, d.action_name || '');
-                html += `<div>- ${jointChinese}：当前${item.current_angle}°（标准${escapeHtml(item.standard_range)}）${item.is_standard?'✓':'✗'} ${escapeHtml(item.error_tip)}</div>`;
+                html += `<div>- ${jointChinese}：当前${item.current_angle}°（标准${escapeHtml(item.standard_range)}${rangeSourceLabel(item.range_source)}）${item.is_standard?'✓':'✗'} ${escapeHtml(item.error_tip)}</div>`;
             });
             el.innerHTML = html;
         }
@@ -1479,6 +1501,8 @@
                     detail: {
                         score_frame: latestEvaluateResult.score_frame,
                         temporal_similarity: latestEvaluateResult.temporal_similarity,
+                        side_used: latestEvaluateResult.side_used,
+                        side_source: latestEvaluateResult.side_source,
                         joint_evaluate: latestEvaluateResult.joint_evaluate
                     }
                 })});
@@ -1494,6 +1518,7 @@
             const parts = [];
             if(detail.score_frame!=null) parts.push('瞬时'+detail.score_frame+'分');
             if(detail.temporal_similarity!=null) parts.push('时序'+Math.round(detail.temporal_similarity*100)+'%');
+            if(detail.side_used) parts.push(detail.side_used);
             if(je.length) parts.push('关节达标'+ok+'/'+je.length);
             return parts.length ? '（'+parts.join(' · ')+'）' : '';
         }
@@ -1539,10 +1564,12 @@
             const el = document.getElementById('image-analyze-result');
             const actionName = escapeHtml(data.action_name);
             const rec = data.recommendation || {};
-            let html = `<p><strong>动作名称：</strong>${actionName}</p><p><strong>整体评估：</strong>${data.overall_standard?'✅ 动作标准':'❌ 动作未达标'}</p><p><strong>评估得分：</strong>${data.score} 分</p><p><strong>评估反馈：</strong>${escapeHtml(data.feedback)}</p><p><strong>各关节详情：</strong></p><ul>`;
+            const sideReason = sideSourceLabel(data.side_source);
+            const sideHtml = data.side_used ? `<p><strong>评估侧别：</strong>${escapeHtml(data.side_used)}${sideReason?`（${escapeHtml(sideReason)}）`:''}</p>` : '';
+            let html = `<p><strong>动作名称：</strong>${actionName}</p>${sideHtml}<p><strong>整体评估：</strong>${data.overall_standard?'✅ 动作标准':'❌ 动作未达标'}</p><p><strong>评估得分：</strong>${data.score} 分</p><p><strong>评估反馈：</strong>${escapeHtml(data.feedback)}</p><p><strong>各关节详情：</strong></p><ul>`;
             (data.joint_evaluate||[]).forEach(item => {
                 const jointChinese = getJointChineseName(item.joint, data.action_name || '');
-                html += `<li>${item.is_standard?'✅':'⚠️'} ${jointChinese}：当前 ${item.current_angle}°（标准范围 ${escapeHtml(item.standard_range)}°）<br><span style="color:${item.is_standard?'#2ecc71':'#e67e22'};">${escapeHtml(item.error_tip)}</span></li>`;
+                html += `<li>${item.is_standard?'✅':'⚠️'} ${jointChinese}：当前 ${item.current_angle}°（标准范围 ${escapeHtml(item.standard_range)}${rangeSourceLabel(item.range_source)}）<br><span style="color:${item.is_standard?'#2ecc71':'#e67e22'};">${escapeHtml(item.error_tip)}</span></li>`;
             });
             html += `</ul><p><strong>训练建议：</strong>每组 ${rec.times_per_set} 次，共 ${rec.sets} 组，${escapeHtml(rec.rhythm)}，${escapeHtml(rec.breath)}</p>`;
             el.innerHTML = html;
@@ -1560,8 +1587,10 @@
                 const formData = new FormData();
                 formData.append('file', fileInput.files[0]);
                 formData.append('action_name', actionName);
-                var sideSel = getSelectedSide();
+                var sideSel = getSelectedSide('image-side-select');
                 if(sideSel) formData.append('side', sideSel);
+                // 单张图片用一次性会话，不读取/污染实时评估或其他用户的滚动窗口。
+                formData.append('session_id', newPoseSessionId());
                 const res = await fetchWithAuth(`${API_BASE}/api/pose/analyze_with_eval`, {method:'POST',body:formData});
                 const data = await res.json();
                 if(data.code===200) renderImageEvalResult(data.data);

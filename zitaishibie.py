@@ -1123,7 +1123,7 @@ async def analyze_image_with_eval(request: Request, file: UploadFile = File(...)
             angle_data = analyze_pose(img)
             if not angle_data:
                 return ("nopose", None)
-            return ("ok", evaluate_action_internal(action_name, angle_data, username))
+            return ("ok", evaluate_action_internal(action_name, angle_data, username, side=side))
 
         tag, payload = await run_in_threadpool(_work)
         if tag == "decode":
